@@ -45,6 +45,7 @@ resource "oci_identity_policy" "ci" {
   freeform_tags  = local.tags
   statements = [
     "Allow group id ${oci_identity_group.ci[0].id} to manage instance-agent-command-family in tenancy",
+    "Allow group id ${oci_identity_group.ci[0].id} to read instance-agent-command-execution-family in tenancy",
     "Allow group id ${oci_identity_group.ci[0].id} to read instances in tenancy",
     "Allow group id ${oci_identity_group.ci[0].id} to read instance-agent-plugins in tenancy",
   ]
