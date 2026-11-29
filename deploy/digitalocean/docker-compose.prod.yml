@@ -162,7 +162,7 @@ services:
     command: ["--mode", "auto"]
     networks:
       - lg_backend_net
-    mem_limit: 3072m
+    mem_limit: ${LG_ML_MEM_LIMIT:-8192m}
     cpus: 2.0
     security_opt:
       - no-new-privileges:true

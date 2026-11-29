@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Run the ML pipeline (drift -> retrain -> score -> evaluate) ON the VM as lgops, invoked through OCI Run Command.
+#   run-ml.sh --mode auto|detect-only|force-retrain
+# Everything verbose goes to /var/log/learnguard/ml-<mode>-<ts>.log; stdout stays SHORT (Run Command truncates
+# output at ~1 KB, keeping the head), so we print only a final one-line summary.
+set -euo pipefail
+
+MODE="auto"
+LG_BASE="${LG_BASE:-/opt/learnguard}"
+COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
+LOG_DIR="/var/log/learnguard"
+DATA_DIR="${LG_BASE}/data"
+OULAD_FILES=(assessments.csv courses.csv studentAssessment.csv studentInfo.csv studentRegistration.csv studentVle.csv vle.csv)
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --mode) MODE="$2"; shift 2 ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+case "${MODE}" in auto|detect-only|force-retrain) ;; *) echo "invalid --mode: ${MODE}" >&2; exit 2 ;; esac
+
+mkdir -p "${LOG_DIR}"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+LOG="${LOG_DIR}/ml-${MODE}-${TS}.log"
+exec 9>"${LG_BASE}/.ml.lock"
+flock -n 9 || { echo "[run-ml] another ML run is in progress"; exit 75; }
+
+log() { printf '[run-ml] %s - %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "${LOG}" >&2; }
+fail() { log "FAILED: $*"; echo "[run-ml] FAILED mode=${MODE}: $* (log: ${LOG})"; exit 1; }
+
+for f in "${OULAD_FILES[@]}"; do
+  [[ -s "${DATA_DIR}/oulad/${f}" ]] || fail "missing dataset file ${DATA_DIR}/oulad/${f} (run scripts/oci/upload-oulad.sh first)"
+done
+[[ -f "${COMPOSE_DIR}/.env" ]] || fail ".env missing: deploy the app first"
+
+# Use the committed compose/scripts of the repo checkout (CD may be behind main).
+if [[ -d "${LG_BASE}/repo/.git" ]]; then
+  rsync -a --exclude '.env' --exclude 'last_good_release.env' "${LG_BASE}/repo/deploy/" "${LG_BASE}/deploy/"
+fi
+
+cd "${COMPOSE_DIR}"
+COMPOSE=(docker compose --env-file .env -f docker-compose.prod.yml)
+log "starting postgres dependency + ml-worker mode=${MODE} (log: ${LOG})"
+"${COMPOSE[@]}" up -d postgres >>"${LOG}" 2>&1
+START="$(date +%s)"
+set +e
+"${COMPOSE[@]}" --profile batch run --rm ml-worker --mode "${MODE}" >>"${LOG}" 2>&1
+RC=$?
+set -e
+ELAPSED=$(( $(date +%s) - START ))
+[[ "${RC}" -eq 0 ]] || { tail -n 15 "${LOG}" >&2; fail "ml-worker exit code ${RC} after ${ELAPSED}s"; }
+
+PRED="$(docker exec lg-postgres sh -c 'psql -U "${POSTGRES_USER:-lgadmin}" -d "${POSTGRES_DB:-learnguard}" -tAc "select count(*) from ml_predictions"' 2>/dev/null | tr -d '[:space:]' || true)"
+REL="$(cat "${DATA_DIR}/artifacts/model-releases/active_release.json" 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("release_id") or d.get("model_version") or "?")' 2>/dev/null || echo "n/a")"
+echo "[run-ml] OK mode=${MODE} elapsed=${ELAPSED}s predictions=${PRED:-n/a} active_release=${REL} log=${LOG}"
