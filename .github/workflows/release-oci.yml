@@ -1,0 +1,345 @@
+# =============================================================================
+# LearnGuard — Release pipeline for Oracle Cloud (OCI) Always Free A1 VM
+#
+#   PR   (paths below)  -> build (arm64) + Trivy scan only. Nothing is pushed or deployed.
+#   push to main        -> build -> scan -> push :<sha> -> resolve @sha256 -> deploy
+#                          (environment `production` approval) -> record prod.yaml via PR.
+#   workflow_dispatch   -> same as push; `deploy` input controls the deploy stage.
+#
+# Upstream pins live in deploy/releases/sources.yaml (bumped by bump-sources.yml via PR).
+# =============================================================================
+name: Release — Build, Scan, Deploy to OCI
+
+on:
+  pull_request:
+    paths:
+      - "deploy/releases/sources.yaml"
+      - "deploy/docker/**"
+      - "deploy/digitalocean/**"
+      - "scripts/**"
+      - ".github/workflows/release-oci.yml"
+      - ".github/workflows/cd-oci-prod.yml"
+  push:
+    branches: [main]
+    paths:
+      - "deploy/releases/sources.yaml"
+      - "deploy/docker/**"
+      - "deploy/digitalocean/**"
+      - "scripts/**"
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: "Deploy to the OCI VM after build (only honoured on main; requires production approval)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+# PRs: one run per ref, newer cancels older. main/dispatch: strictly serialised, never cancelled.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('release-oci-pr-{0}', github.ref) || 'release-prod' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  sources:
+    name: Read upstream sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.read.outputs.matrix }}
+      images: ${{ steps.read.outputs.images }}
+      namespace: ${{ steps.read.outputs.namespace }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build matrix from deploy/releases/sources.yaml
+        id: read
+        run: |
+          python3 -m pip install --no-cache-dir pyyaml
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          import yaml
+
+          data = yaml.safe_load(Path("deploy/releases/sources.yaml").read_text(encoding="utf-8"))
+          comps = data["components"]
+          if set(comps) != {"api", "ml", "fe"}:
+              raise SystemExit(f"ERROR: components must be exactly api, ml, fe; got {sorted(comps)}")
+
+          include = []
+          images = {}
+          for name in ("api", "ml", "fe"):
+              c = comps[name]
+              for key in ("image_name", "repo", "ref", "dockerfile", "context_dir"):
+                  if not c.get(key):
+                      raise SystemExit(f"ERROR: components.{name}.{key} is missing")
+              if not re.fullmatch(r"[0-9a-f]{40}", str(c["ref"])):
+                  raise SystemExit(f"ERROR: components.{name}.ref must be a 40-hex commit SHA")
+              if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", c["image_name"]):
+                  raise SystemExit(f"ERROR: components.{name}.image_name is invalid")
+              if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", c["repo"]):
+                  raise SystemExit(f"ERROR: components.{name}.repo is invalid")
+              if not re.fullmatch(r"[A-Za-z0-9._/-]+", c["dockerfile"]) or ".." in c["dockerfile"]:
+                  raise SystemExit(f"ERROR: components.{name}.dockerfile is invalid")
+              if not re.fullmatch(r"[A-Za-z0-9._-]+", c["context_dir"]):
+                  raise SystemExit(f"ERROR: components.{name}.context_dir is invalid")
+              include.append({"component": name, **{k: str(c[k]) for k in ("image_name", "repo", "ref", "dockerfile", "context_dir")}})
+              images[name] = c["image_name"]
+
+          namespace = os.environ["GITHUB_REPOSITORY_OWNER"].lower()
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}\n")
+              fh.write(f"images={json.dumps(images, separators=(',', ':'))}\n")
+              fh.write(f"namespace={namespace}\n")
+          PY
+
+  build:
+    name: "Build & scan (${{ matrix.component }}, arm64)"
+    needs: [sources]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.sources.outputs.matrix) }}
+    env:
+      IMAGE_REF: ghcr.io/${{ needs.sources.outputs.namespace }}/${{ matrix.image_name }}:${{ github.sha }}
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - name: Checkout learnguard-platform
+        uses: actions/checkout@v4
+        with:
+          path: learnguard-platform
+          persist-credentials: false
+
+      - name: Checkout upstream ${{ matrix.repo }}@${{ matrix.ref }}
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.repo }}
+          ref: ${{ matrix.ref }}
+          path: ${{ matrix.context_dir }}
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (linux/arm64) for scanning
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context_dir }}
+          file: learnguard-platform/${{ matrix.dockerfile }}
+          platforms: linux/arm64
+          load: true
+          push: false
+          tags: ${{ env.IMAGE_REF }}
+          cache-from: type=gha,scope=${{ matrix.component }}-arm64
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}-arm64
+
+      - name: Trivy vulnerability scan (CRITICAL,HIGH)
+        uses: aquasecurity/trivy-action@0.35.0
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Push the exact image that was just scanned (no rebuild => scanned == shipped).
+      - name: Push scanned image
+        if: env.PUSH == 'true'
+        run: docker push "${IMAGE_REF}"
+
+  resolve:
+    name: Resolve immutable @sha256 digests
+    needs: [sources, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      api_image: ${{ steps.digests.outputs.api_image }}
+      ml_image: ${{ steps.digests.outputs.ml_image }}
+      fe_image: ${{ steps.digests.outputs.fe_image }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve digests of :${{ github.sha }}
+        id: digests
+        env:
+          IMAGES_JSON: ${{ needs.sources.outputs.images }}
+          NAMESPACE: ${{ needs.sources.outputs.namespace }}
+        run: |
+          set -euo pipefail
+          for comp in api ml fe; do
+            name="$(jq -er --arg c "${comp}" '.[$c]' <<<"${IMAGES_JSON}")"
+            repo="${REGISTRY}/${NAMESPACE}/${name}"
+            digest="$(docker buildx imagetools inspect "${repo}:${GITHUB_SHA}" --format '{{.Manifest.Digest}}')"
+            if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not resolve a sha256 digest for ${comp} (${repo}:${GITHUB_SHA})"
+              exit 1
+            fi
+            ref="${repo}@${digest}"
+            echo "${comp}_image=${ref}" >> "${GITHUB_OUTPUT}"
+            echo "- \`${comp}\`: \`${ref}\`" >> "${GITHUB_STEP_SUMMARY}"
+          done
+
+  deploy:
+    name: Deploy to OCI (production)
+    needs: [resolve]
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main')
+    permissions:
+      contents: read
+      packages: read
+    uses: ./.github/workflows/cd-oci-prod.yml
+    with:
+      api_image: ${{ needs.resolve.outputs.api_image }}
+      fe_image: ${{ needs.resolve.outputs.fe_image }}
+      ml_image: ${{ needs.resolve.outputs.ml_image }}
+      sha: ${{ github.sha }}
+    secrets: inherit
+
+  record:
+    name: Record release in deploy/releases/prod.yaml
+    needs: [sources, resolve, deploy]
+    if: needs.deploy.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      API_IMAGE: ${{ needs.resolve.outputs.api_image }}
+      ML_IMAGE: ${{ needs.resolve.outputs.ml_image }}
+      FE_IMAGE: ${{ needs.resolve.outputs.fe_image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Update prod.yaml (keeps schema release-manifest.v2, preserves comments)
+        run: |
+          python3 -m pip install --no-cache-dir pyyaml
+          python3 - <<'PY'
+          import os
+          import re
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          import yaml
+
+          sources = yaml.safe_load(Path("deploy/releases/sources.yaml").read_text(encoding="utf-8"))["components"]
+          path = Path("deploy/releases/prod.yaml")
+          text = path.read_text(encoding="utf-8")
+
+          # manifest component key -> (sources.yaml key, image env var)
+          mapping = {
+              "api": ("api", "API_IMAGE"),
+              "ml_batch": ("ml", "ML_IMAGE"),
+              "frontend": ("fe", "FE_IMAGE"),
+          }
+
+          def set_in_block(src, block, key, value):
+              # Replace `key:` inside the 2-space-indented `block:` under `components:`.
+              pattern = re.compile(
+                  r"(?ms)(^  " + re.escape(block) + r":\n(?:    .*\n)*?    " + re.escape(key) + r': )"[^"\n]*"'
+              )
+              new, n = pattern.subn(lambda m: m.group(1) + '"' + value + '"', src, count=1)
+              if n != 1:
+                  raise SystemExit(f"ERROR: could not update components.{block}.{key} in prod.yaml")
+              return new
+
+          for block, (skey, env) in mapping.items():
+              image = os.environ[env]
+              if not re.fullmatch(r"ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}", image):
+                  raise SystemExit(f"ERROR: {env} is not a ghcr.io @sha256 reference")
+              text = set_in_block(text, block, "image", image)
+              text = set_in_block(text, block, "source_repo", sources[skey]["repo"])
+              text = set_in_block(text, block, "source_commit", sources[skey]["ref"])
+
+          now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          text, n1 = re.subn(r'(?m)^updated_at: ".*"$', f'updated_at: "{now}"', text, count=1)
+          text, n2 = re.subn(r'(?m)^updated_by: ".*"$', 'updated_by: "github-actions[bot]"', text, count=1)
+          text, n3 = re.subn(r"(?m)^target_platform: .*$", "target_platform: oci-a1-compose", text, count=1)
+          if (n1, n2, n3) != (1, 1, 1):
+              raise SystemExit("ERROR: header fields (updated_at/updated_by/target_platform) not found in prod.yaml")
+
+          yaml.safe_load(text)  # sanity: still valid YAML
+          path.write_text(text, encoding="utf-8")
+          PY
+
+      - name: Open PR with the new manifest (skipped when nothing changed)
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # Ignore the timestamp-only churn: compare everything except updated_at.
+          changed="$(git diff -U0 -- deploy/releases/prod.yaml | grep -E '^[+-][^+-]' | grep -vE '^[+-]updated_at:' || true)"
+          if [[ -z "${changed}" ]]; then
+            echo "prod.yaml already records this release; nothing to do."
+            exit 0
+          fi
+          short="${RELEASE_SHA:0:12}"
+          branch="release/record-${RELEASE_SHA}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${branch}"
+          git add deploy/releases/prod.yaml
+          git commit -m "chore(release): record production release ${short}" \
+                     -m "Deployed to OCI by workflow run ${GITHUB_RUN_ID}; images pinned by @sha256 digest."
+          git push --force origin "${branch}"
+          if [[ -n "$(gh pr list --head "${branch}" --state open --json number --jq '.[].number')" ]]; then
+            echo "PR for ${branch} already exists."
+            exit 0
+          fi
+          gh pr create \
+            --base main \
+            --head "${branch}" \
+            --title "chore(release): record production release ${short}" \
+            --body "Automated record of the production release deployed to OCI from \`${RELEASE_SHA}\` (run ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). Updates \`deploy/releases/prod.yaml\` with the deployed @sha256 digests and upstream source commits from \`deploy/releases/sources.yaml\`."

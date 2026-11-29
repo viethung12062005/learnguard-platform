@@ -1,0 +1,30 @@
+# Upstream source pins — single source of truth for release-oci.yml (build) and bump-sources.yml.
+#
+# Each component is built from `repo`@`ref` (full 40-hex commit SHA) using the platform-owned
+# Dockerfile at `dockerfile` (relative to the learnguard-platform repo root). The build context is
+# the checked-out upstream repo. Images are published to ghcr.io/<owner>/<image_name> (linux/arm64).
+#
+# Changing a `ref` requires a reviewed PR (bump-sources.yml opens it); merging it to main triggers
+# build -> scan -> approval -> deploy to OCI.
+
+schema: release-sources.v1
+
+components:
+  api:
+    image_name: learnguard-api
+    repo: ntk223/BE-MLOPS
+    ref: "a2bae92603aea5796de03267f32cc55589dfd9d0"
+    dockerfile: deploy/docker/Dockerfile.api
+    context_dir: BE-MLOPS
+  ml:
+    image_name: learnguard-ml
+    repo: ntk223/Data-ML-MLOPS
+    ref: "72c96cdfde4bbf084cc68ede500aa4f0c4e3decf"
+    dockerfile: deploy/docker/Dockerfile.ml
+    context_dir: Data-ML-MLOPS
+  fe:
+    image_name: learnguard-fe
+    repo: ntk223/FE-MLOPS
+    ref: "0f70e1498cd05360876da361b347b48d1af31eda"
+    dockerfile: deploy/docker/Dockerfile.fe
+    context_dir: FE-MLOPS
