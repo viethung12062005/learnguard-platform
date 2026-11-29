@@ -1,0 +1,59 @@
+name: Bump upstream source pins
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update source pins
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import json, re, subprocess
+          from pathlib import Path
+          import yaml
+          path = Path('deploy/releases/sources.yaml')
+          text = path.read_text()
+          sources = yaml.safe_load(text)['components']
+          for component in ('api', 'ml', 'fe'):
+              repo = sources[component]['repo']
+              if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
+                  raise SystemExit('Invalid repository')
+              metadata = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}']))
+              branch = metadata['default_branch']
+              sha = subprocess.check_output(['gh', 'api', f'repos/{repo}/commits/{branch}', '--jq', '.sha'], text=True).strip()
+              if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                  raise SystemExit('Invalid commit SHA')
+              pattern = r'(?m)^(  ' + re.escape(component) + r':\n(?:    .*\n)*?    ref: )"[0-9a-f]{40}"'
+              text, count = re.subn(pattern, lambda m: m.group(1) + '"' + sha + '"', text, count=1)
+              if count != 1:
+                  raise SystemExit(f'Could not update {component}')
+          path.write_text(text)
+          PY
+      - name: Open review PR
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- deploy/releases/sources.yaml; then
+            echo 'Upstream pins are current.'
+            exit 0
+          fi
+          branch="release/bump-sources-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -b "$branch"
+          git add deploy/releases/sources.yaml
+          git commit -m 'chore(release): bump upstream sources'
+          git push origin "$branch"
+          gh pr create --base main --head "$branch" --title 'chore(release): bump upstream sources' --body 'Review the upstream commit changes before merging and deploying.'

@@ -1,0 +1,100 @@
+name: Deploy production to OCI
+on:
+  workflow_call:
+    inputs:
+      api_image: {type: string, required: true}
+      fe_image: {type: string, required: true}
+      ml_image: {type: string, required: true}
+      sha: {type: string, required: true}
+      dry_run: {type: boolean, required: false, default: false}
+  workflow_dispatch:
+    inputs:
+      api_image: {description: 'API image digest (blank uses manifest)', type: string}
+      fe_image: {description: 'Frontend image digest (blank uses manifest)', type: string}
+      ml_image: {description: 'ML image digest (blank uses manifest)', type: string}
+      sha: {description: 'Platform commit (blank uses current commit)', type: string}
+      dry_run: {description: 'Validate locally without deployment', type: boolean, default: false}
+permissions:
+  contents: read
+concurrency:
+  group: oci-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve and validate inputs
+        id: inputs
+        env:
+          API_IMAGE: ${{ inputs.api_image }}
+          FE_IMAGE: ${{ inputs.fe_image }}
+          ML_IMAGE: ${{ inputs.ml_image }}
+          SHA: ${{ inputs.sha }}
+          HOST_IP: ${{ vars.OCI_HOST }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          import ipaddress, os, re
+          import yaml
+          from pathlib import Path
+          manifest = yaml.safe_load(Path('deploy/releases/prod.yaml').read_text())
+          assert manifest['schema'] == 'release-manifest.v2'
+          components = manifest['components']
+          values = {key: os.environ[key] or components[name]['image'] for key, name in [('API_IMAGE','api'), ('FE_IMAGE','frontend'), ('ML_IMAGE','ml_batch')]}
+          for key, value in values.items():
+              if not re.fullmatch(r'ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}', value):
+                  raise SystemExit(f'Invalid immutable image reference: {key}')
+          sha = os.environ['SHA'] or os.environ['GITHUB_SHA']
+          if not re.fullmatch(r'[0-9a-f]{40}', sha):
+              raise SystemExit('Invalid platform SHA')
+          host = str(ipaddress.IPv4Address(os.environ['HOST_IP'])).replace('.', '-') + '.sslip.io'
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              for key, value in values.items():
+                  out.write(f'{key.lower()}={value}\n')
+              out.write(f'sha={sha}\nhost={host}\n')
+          PY
+      - name: Validate deployment locally
+        if: inputs.dry_run == true
+        env:
+          API_IMAGE: ${{ steps.inputs.outputs.api_image }}
+          FE_IMAGE: ${{ steps.inputs.outputs.fe_image }}
+          ML_IMAGE: ${{ steps.inputs.outputs.ml_image }}
+        run: bash scripts/cd/deploy-do.sh --dry-run --api-image "$API_IMAGE" --fe-image "$FE_IMAGE" --ml-image "$ML_IMAGE"
+      - name: Install OCI CLI
+        if: inputs.dry_run != true
+        run: python3 -m pip install --quiet oci-cli
+      - name: Deploy through OCI Run Command
+        if: inputs.dry_run != true
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          INSTANCE_ID: ${{ vars.OCI_INSTANCE_ID }}
+          API_IMAGE: ${{ steps.inputs.outputs.api_image }}
+          FE_IMAGE: ${{ steps.inputs.outputs.fe_image }}
+          ML_IMAGE: ${{ steps.inputs.outputs.ml_image }}
+          SHA: ${{ steps.inputs.outputs.sha }}
+          HOST: ${{ steps.inputs.outputs.host }}
+        run: |
+          set -euo pipefail
+          command_file="$(mktemp)"
+          trap 'rm -f "$command_file"' EXIT
+          cat > "$command_file" <<EOF_COMMAND
+          set -euo pipefail
+          sudo -n -u lgops -H bash -c 'set -euo pipefail; repo=/opt/learnguard/repo; export GIT_TERMINAL_PROMPT=0; if [ ! -d "\$repo/.git" ]; then git clone --quiet https://github.com/viethung12062005/learnguard-platform.git "\$repo"; fi; git -C "\$repo" fetch --quiet origin main; git -C "\$repo" merge-base --is-ancestor $SHA origin/main; git -C "\$repo" checkout --quiet --force --detach $SHA; exec bash "\$repo/scripts/oci/run-deploy.sh" --sha $SHA --api-image $API_IMAGE --fe-image $FE_IMAGE --ml-image $ML_IMAGE --host $HOST'
+          EOF_COMMAND
+          test "$(wc -c < "$command_file")" -lt 3000
+          bash scripts/oci/remote-run.sh --instance-id "$INSTANCE_ID" --command-file "$command_file" --timeout 1800 --tail 80
+      - name: Check public health endpoint
+        if: inputs.dry_run != true
+        env:
+          HOST: ${{ steps.inputs.outputs.host }}
+        run: curl -fsS --retry 12 --retry-delay 15 --retry-all-errors "https://${HOST}/healthz"
