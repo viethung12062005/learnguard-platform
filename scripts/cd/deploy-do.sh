@@ -324,6 +324,28 @@ else
 fi
 
 # -----------------------------------------------------------------------------
+# 6b. Seed application accounts (idempotent) BEFORE the smoke test, which logs in with them.
+#     Skipped when the compose file has no seed-users job (e.g. older releases).
+# -----------------------------------------------------------------------------
+if [[ "${DRY_RUN}" == "false" ]]; then
+  if "${COMPOSE_CMD[@]}" --profile ops config --services 2>/dev/null | grep -qx seed-users; then
+    log "6b/7 Seeding application accounts (idempotent)..."
+    SEED_RC=0
+    SEED_OUT="$("${COMPOSE_CMD[@]}" --profile ops run --rm -T seed-users 2>&1)" || SEED_RC=$?
+    # The seeder prints no secrets; keep only its status lines and errors, bounded.
+    printf '%s\n' "${SEED_OUT}" | { grep -Ei '^(created|exists|updated|skipped)|error|could not|must' || true; } | head -n 20
+    if [[ "${SEED_RC}" -ne 0 ]]; then
+      log "ERROR: seed-users failed (exit ${SEED_RC})"
+      trigger_auto_rollback "seed_users_failure"
+    fi
+  else
+    log "6b/7 No seed-users job in the compose file; skipping account seeding."
+  fi
+else
+  log "[DRY-RUN] Would seed application accounts with the seed-users job (if defined)"
+fi
+
+# -----------------------------------------------------------------------------
 # 7. Run Post-Deploy E2E Smoke Tests
 # -----------------------------------------------------------------------------
 log "7/7 Executing post-deployment E2E smoke test suite..."
