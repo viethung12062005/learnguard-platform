@@ -94,7 +94,18 @@ main() {
     esac
   done
 
-  [[ "${instance_id}" == ocid1.instance.* ]] || die "--instance-id must be an instance OCID" 2
+  # `auto` (default for CD) finds the running VM by display name, so pause -> resume (new OCID) needs no manual step.
+  [[ -n "${instance_id}" ]] || instance_id="auto"
+  if [[ "${instance_id}" == "auto" ]]; then
+    command -v "${OCI_BIN}" >/dev/null 2>&1 || die "OCI CLI '${OCI_BIN}' not found"
+    local inst_name="${OCI_INSTANCE_NAME:-learnguard-prod-vm}" lookup_comp="${compartment_id:-${OCI_CLI_TENANCY:-}}"
+    [[ -n "${lookup_comp}" ]] || die "OCI_CLI_TENANCY is not set" 2
+    instance_id="$("${OCI_BIN}" compute instance list --compartment-id "${lookup_comp}" --display-name "${inst_name}" \
+      --lifecycle-state RUNNING --query 'data[0].id' --raw-output 2>/dev/null || true)"
+    [[ "${instance_id}" == ocid1.instance.* ]] || die "No RUNNING instance named '${inst_name}' found (is the VM paused? run the infra workflow: resume)"
+    log "Resolved instance '${inst_name}' -> ${instance_id##*.}"
+  fi
+  [[ "${instance_id}" == ocid1.instance.* ]] || die "--instance-id must be an instance OCID or 'auto'" 2
   [[ -f "${command_file}" ]] || die "--command-file not found: ${command_file}" 2
   [[ "${timeout}" =~ ^[0-9]+$ && "${timeout}" -ge 1 && "${timeout}" -le 7200 ]] || die "--timeout must be 1..7200" 2
   [[ "${tail_n}" =~ ^[0-9]+$ ]] || die "--tail must be a non-negative integer" 2
@@ -108,7 +119,8 @@ main() {
   command -v jq >/dev/null 2>&1 || die "jq is required"
   command -v "${OCI_BIN}" >/dev/null 2>&1 || die "OCI CLI '${OCI_BIN}' not found"
 
-  local tmp
+  # Deliberately NOT `local`: the EXIT trap fires after main() returns, when a local ${tmp}
+  # is out of scope and `set -u` aborts with "tmp: unbound variable" (exit 1 after success).
   tmp="$(mktemp -d)"
   trap 'rm -rf "${tmp}"' EXIT
 

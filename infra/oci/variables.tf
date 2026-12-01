@@ -19,6 +19,12 @@ variable "environment" {
   default = "prod"
 }
 
+variable "run_command_instance_id" {
+  description = "OCID of the VM to pin in the Run Command dynamic group (verified-working rule). Empty = tag-based rule only."
+  type        = string
+  default     = ""
+}
+
 # ---------------------------------------------------------------------------
 # Always-Free guardrails: Terraform REFUSES anything that could cost money.
 # Always Free A1 pool = 4 OCPU / 24 GB total, block storage = 200 GB total.

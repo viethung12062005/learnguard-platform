@@ -60,16 +60,19 @@ resource "oci_identity_api_key" "ci" {
 # The agent itself also needs permission to poll and report executions. Scope the
 # dynamic group to this instance; after resume its matching rule follows the new OCID.
 resource "oci_identity_dynamic_group" "run_command_vm" {
-  count          = local.ci_enabled && var.vm_enabled ? 1 : 0
+  count          = local.ci_enabled ? 1 : 0
   compartment_id = var.tenancy_ocid
   name           = "learnguard-run-command-vm"
   description    = "Allow only the LearnGuard VM to process its own Run Command executions"
-  matching_rule  = "instance.id = '${oci_core_instance.vm[0].id}'"
-  freeform_tags  = local.tags
+  # The instance OCID rule is the one verified to work with Run Command (the tag-only rule left
+  # the agent's poll at 404 NotAuthorizedOrNotFound). Keep the tag rule as a fallback so a
+  # pause -> resume (new OCID) still matches once the OCID rule is stale.
+  matching_rule = var.run_command_instance_id != "" ? "ANY {instance.id = '${var.run_command_instance_id}', ALL {instance.compartment.id = '${var.tenancy_ocid}', tag.project.value = 'learnguard'}}" : "ALL {instance.compartment.id = '${var.tenancy_ocid}', tag.project.value = 'learnguard'}"
+  freeform_tags = local.tags
 }
 
 resource "oci_identity_policy" "run_command_vm" {
-  count          = local.ci_enabled && var.vm_enabled ? 1 : 0
+  count          = local.ci_enabled ? 1 : 0
   compartment_id = var.tenancy_ocid
   name           = "learnguard-run-command-vm-policy"
   description    = "Allow the VM agent to process only its own command executions"
