@@ -91,7 +91,14 @@ if [[ -n "${LG_ML_IMAGE:-}" ]]; then
   update_env_var "LG_ML_IMAGE" "${LG_ML_IMAGE}" "${ENV_FILE}"
 fi
 
-docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}" up -d api frontend
+COMPOSE_CMD=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}")
+if grep -qx 'ENABLE_MLOPS=true' "${ENV_FILE}"; then
+  if grep -qx 'ENABLE_TLS=true' "${ENV_FILE}"; then
+    COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.tls.yml")
+  fi
+  COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.mlops.yml" --profile mlops)
+fi
+"${COMPOSE_CMD[@]}" up -d api frontend
 
 log "Waiting for rolled-back containers to report healthy..."
 HEALTHY=false

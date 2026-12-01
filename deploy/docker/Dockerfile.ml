@@ -6,7 +6,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Build virtual environment with pinned ML dependencies
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS builder
+FROM python:3.12.16-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -22,13 +22,13 @@ COPY requirements.txt pyproject.toml ./
 COPY src ./src
 
 RUN pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel>=0.46.2" && \
-    pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir -r requirements.txt "mlflow-skinny==3.10.1" && \
     pip install --no-cache-dir --no-deps .
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal non-root runtime image
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS runtime
+FROM python:3.12.16-slim AS runtime
 
 LABEL org.opencontainers.image.title="learnguard-ml" \
       org.opencontainers.image.description="LearnGuard M1-M5 Batch Scoring, Drift Triage & Continual Retraining Worker" \
@@ -44,18 +44,28 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Apply latest Debian security patches (e.g. zlib1g), remove system setuptools/ensurepip outside /opt/venv, and create unprivileged user (UID/GID 10001)
+# Apply Debian security patches and create the unprivileged user (UID/GID 10001).
 RUN apt-get update && \
     apt-get upgrade -y --no-install-recommends && \
     rm -rf /var/lib/apt/lists/* && \
-    find /usr /lib -name "*setuptools*" -exec rm -rf {} + 2>/dev/null || true && \
     groupadd --gid 10001 learnguard && \
     useradd --uid 10001 --gid 10001 --create-home --shell /usr/sbin/nologin learnguard && \
     mkdir -p /tmp/learnguard-matplotlib /mnt/data/oulad /mnt/data/artifacts && \
     chown -R learnguard:learnguard /tmp/learnguard-matplotlib /mnt/data
 
 COPY --from=builder /opt/venv /opt/venv
-RUN rm -rf /opt/venv/lib/python*/site-packages/pip* /opt/venv/lib/python*/site-packages/setuptools* /opt/venv/lib/python*/site-packages/wheel*
+# Keep build tools and the bundled ensurepip wheels out of the runtime environment.
+RUN rm -rf /usr/local/lib/python*/ensurepip \
+        /usr/lib/python*/ensurepip /usr/lib/python*/dist-packages/pip* \
+        /usr/lib/python*/dist-packages/setuptools* /usr/lib/python*/dist-packages/_distutils_hack \
+        /usr/lib/python*/dist-packages/distutils-precedence.pth /usr/bin/pip* \
+        /usr/local/lib/python*/site-packages/pip* /usr/local/lib/python*/site-packages/setuptools* \
+        /usr/local/lib/python*/site-packages/wheel* /usr/local/lib/python*/site-packages/_distutils_hack \
+        /usr/local/lib/python*/site-packages/distutils-precedence.pth \
+        /opt/venv/lib/python*/site-packages/pip* /opt/venv/lib/python*/site-packages/setuptools* \
+        /opt/venv/lib/python*/site-packages/wheel* /opt/venv/lib/python*/site-packages/_distutils_hack \
+        /opt/venv/lib/python*/site-packages/distutils-precedence.pth \
+        /usr/local/bin/pip* /usr/local/bin/wheel /opt/venv/bin/pip* /opt/venv/bin/wheel
 COPY src ./src
 COPY db ./db
 

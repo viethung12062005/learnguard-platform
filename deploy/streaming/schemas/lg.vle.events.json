@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lg.vle.events",
+  "type": "object",
+  "required": [
+    "sim_run_id",
+    "code_module",
+    "code_presentation",
+    "student_key",
+    "scenario",
+    "event_ts",
+    "sim_week",
+    "id_site",
+    "date",
+    "sum_click"
+  ],
+  "properties": {
+    "sim_run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "code_module": {
+      "type": "string",
+      "enum": [
+        "AAA",
+        "BBB",
+        "CCC",
+        "DDD",
+        "EEE",
+        "FFF",
+        "GGG"
+      ]
+    },
+    "code_presentation": {
+      "type": "string",
+      "enum": [
+        "2013B",
+        "2013J",
+        "2014B",
+        "2014J"
+      ]
+    },
+    "student_key": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{16}$"
+    },
+    "scenario": {
+      "type": "string",
+      "enum": [
+        "baseline_no_drift",
+        "gradual_covariate_drift",
+        "new_semester_cohort",
+        "corrupted_feed_quarantine",
+        "rejected_challenger_guard"
+      ]
+    },
+    "event_ts": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "sim_week": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 38
+    },
+    "id_site": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "date": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 265
+    },
+    "sum_click": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 6977
+    }
+  },
+  "additionalProperties": false
+}

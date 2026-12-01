@@ -1,0 +1,14 @@
+{
+  "schema_version": "active-model-release.v1",
+  "updated_at": "2026-11-20T04:00:00+00:00",
+  "current_release": {
+    "release_id": "release-weekly-20261120T040000Z",
+    "model_version": "logistic-m3-v1",
+    "snapshot_version": "oulad-20261120",
+    "release_dir": "/mnt/data/artifacts/model-releases/release-weekly-20261120T040000Z",
+    "production_threshold": 0.61,
+    "promoted_at": "2026-11-20T04:00:00+00:00"
+  },
+  "previous_release": null,
+  "history": []
+}

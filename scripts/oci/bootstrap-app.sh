@@ -130,10 +130,55 @@ phase_preauth() (
   fi
 )
 
+phase_mlops_env() (
+  umask 077
+  local credentials="${COMPOSE_DIR}/.mlops-credentials"
+  local htpasswd_file="${COMPOSE_DIR}/.htpasswd"
+  local grafana_password basic_auth basic_password password_hash
+  local data_root
+  grafana_password="$(get_kv GRAFANA_ADMIN_PASSWORD "${ENV_FILE}")"
+  basic_auth="$(get_kv MLOPS_BASIC_AUTH "${ENV_FILE}")"
+  basic_auth="${basic_auth#\'}"
+  basic_auth="${basic_auth%\'}"
+
+  # Save generated credentials before updating .env so an interrupted run can recover them.
+  if [[ -z "${grafana_password}" || -z "${basic_auth}" ]]; then
+    touch "${credentials}"
+    chmod 0600 "${credentials}"
+  fi
+  if [[ -z "${grafana_password}" ]]; then
+    grafana_password="$(get_kv GRAFANA_ADMIN_PASSWORD "${credentials}")"
+    if [[ -z "${grafana_password}" ]]; then
+      grafana_password="$(openssl rand -hex 24)"
+      set_kv GRAFANA_ADMIN_PASSWORD "${grafana_password}" "${credentials}"
+    fi
+    set_kv GRAFANA_ADMIN_PASSWORD "${grafana_password}" "${ENV_FILE}"
+  fi
+  if [[ -z "${basic_auth}" ]]; then
+    basic_password="$(get_kv MLOPS_BASIC_AUTH_PASSWORD "${credentials}")"
+    if [[ -z "${basic_password}" ]]; then
+      basic_password="$(openssl rand -hex 24)"
+      set_kv MLOPS_BASIC_AUTH_PASSWORD "${basic_password}" "${credentials}"
+    fi
+    password_hash="$(openssl passwd -6 -stdin <<< "${basic_password}")"
+    basic_auth="mlops:${password_hash}"
+    # Both Compose and Bash interpret single quotes literally, including the hash's dollar signs.
+    set_kv MLOPS_BASIC_AUTH "'${basic_auth}'" "${ENV_FILE}"
+  fi
+  [[ "${basic_auth}" =~ ^[A-Za-z0-9_.-]+:[^[:space:]:]+$ ]] || die "MLOPS_BASIC_AUTH must contain a single htpasswd entry."
+  if [[ ! -f "${htpasswd_file}" ]] || ! cmp -s "${htpasswd_file}" - <<< "${basic_auth}"; then
+    "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${htpasswd_file}" <<< "${basic_auth}"
+  fi
+
+  data_root="$(get_kv LG_DATA_ROOT "${ENV_FILE}")"
+  data_root="${data_root:-/opt/learnguard/data}"
+  "${SUDO[@]}" install -d -m 0750 -o 10001 -g 10001 "${data_root}/mlflow" "${data_root}/mlflow/artifacts"
+  "${SUDO[@]}" install -d -m 0750 -o 472 -g 472 "${data_root}/grafana"
+  "${SUDO[@]}" install -d -m 0750 -o 65534 -g 65534 "${data_root}/prometheus" "${data_root}/alertmanager"
+)
+
 # Seed account credentials (advisor/admin). Never prints values, never overwrites existing ones.
 # .app-accounts holds "email:password" lines (0600) so the operator can read them once over SSH.
-# The passwords go to .env (SEED_*_PASSWORD) and are consumed by the idempotent seed-users job
-# that run-deploy.sh runs after each deploy.
 phase_app_accounts() (
   umask 077
   local accounts="${COMPOSE_DIR}/.app-accounts"
@@ -200,13 +245,20 @@ phase_env() {
   [[ "${#bad[@]}" -eq 0 ]] || die "Unresolved placeholder(s) in .env: ${bad[*]}"
   phase_preauth
   phase_app_accounts
+  if [[ "$(get_kv ENABLE_MLOPS "${ENV_FILE}")" == "true" ]]; then
+    phase_mlops_env
+  fi
   log "env phase done."
 }
 
 # --- phase: tls --------------------------------------------------------------
 compose_tls() {
-  docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_DIR}/docker-compose.prod.yml" \
-    -f "${COMPOSE_DIR}/docker-compose.tls.yml" "$@"
+  local compose=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_DIR}/docker-compose.prod.yml"
+    -f "${COMPOSE_DIR}/docker-compose.tls.yml")
+  if [[ "$(get_kv ENABLE_MLOPS "${ENV_FILE}")" == "true" ]]; then
+    compose+=(-f "${COMPOSE_DIR}/docker-compose.mlops.yml" --profile mlops)
+  fi
+  "${compose[@]}" "$@"
 }
 
 install_hook_and_timer() {

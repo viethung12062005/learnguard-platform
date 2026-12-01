@@ -77,7 +77,7 @@ jobs:
           OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
           OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_CLI_REGION: ${{ vars.OCI_REGION }}
-          INSTANCE_ID: ${{ vars.OCI_INSTANCE_ID }}
+          INSTANCE_ID: auto
           API_IMAGE: ${{ steps.inputs.outputs.api_image }}
           FE_IMAGE: ${{ steps.inputs.outputs.fe_image }}
           ML_IMAGE: ${{ steps.inputs.outputs.ml_image }}

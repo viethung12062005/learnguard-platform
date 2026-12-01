@@ -1,0 +1,213 @@
+# Demo-only Airflow services. Combine with the production, mlops and stream overlays.
+x-airflow-env: &airflow-env
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
+  AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+  AIRFLOW__CORE__PARALLELISM: "4"
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+  AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/airflow/execution/
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: >-
+    python -c "import os; from urllib.parse import quote;
+    print('postgresql+psycopg://airflow:' + quote(os.environ['LG_AIRFLOW_DB_PASSWORD'], safe='') + '@airflow-db:5432/airflow')"
+  LG_AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:-}
+  AIRFLOW__API__BASE_URL: ${AIRFLOW_BASE_URL:-/airflow}
+  AIRFLOW__API__WORKERS: "1"
+  AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-}
+  AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-}
+  AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
+  LG_ML_IMAGE: ${LG_ML_IMAGE:-}
+  LG_DATA_ROOT: ${LG_DATA_ROOT:-/opt/learnguard/data}
+  LG_ML_HOST_SCRIPTS: ${LG_DEMO_REPO:-/opt/learnguard/repo}/deploy/ml
+  LG_AIRFLOW_HOST_CONFIG: ${LG_DEMO_REPO:-/opt/learnguard/repo}/airflow/config
+  LG_ML_LOCK: ${LG_DEMO_BASE:-/opt/learnguard}/.ml.lock
+  POSTGRES_DB: ${POSTGRES_DB:-learnguard}
+  LEARNGUARD_CUTOFF_DAY: ${LEARNGUARD_CUTOFF_DAY:-27}
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:3.4.0-python3.12
+  platform: linux/arm64
+  profiles: [demo]
+  environment: *airflow-env
+  restart: unless-stopped
+  security_opt: [no-new-privileges:true]
+  networks: [lg_airflow_net]
+
+services:
+  airflow-db:
+    image: postgres:16.11-alpine
+    platform: linux/arm64
+    container_name: lg-airflow-db
+    profiles: [demo]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: airflow
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: ${AIRFLOW_DB_PASSWORD:-}
+    volumes:
+      - airflow_db_data:/var/lib/postgresql/data
+    networks: [lg_airflow_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    mem_limit: 256m
+    security_opt: [no-new-privileges:true]
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: lg-airflow-init
+    restart: "no"
+    command: ["bash", "/opt/airflow/lg-config/init.sh"]
+    environment:
+      <<: *airflow-env
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-}
+    volumes:
+      - ../../airflow/config:/opt/airflow/lg-config:ro
+    depends_on:
+      airflow-db:
+        condition: service_healthy
+    mem_limit: 768m
+
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: lg-airflow-apiserver
+    command: ["api-server", "--proxy-headers"]
+    environment:
+      <<: *airflow-env
+      FORWARDED_ALLOW_IPS: ${AIRFLOW_FORWARDED_ALLOW_IPS:-127.0.0.1}
+    volumes:
+      - airflow_task_logs:/opt/airflow/logs
+    networks: [lg_airflow_net, lg_frontend_net]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/airflow/api/v2/monitor/health', timeout=4).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    mem_limit: 1024m
+
+  airflow-scheduler:
+    <<: *airflow-common
+    image: learnguard-airflow-demo:3.4.0-python3.12
+    build: ../../airflow
+    container_name: lg-airflow-scheduler
+    # The arbitrary UID matches ownership of the ML artifacts on the VM.
+    user: "10001:0"
+    command: ["scheduler"]
+    environment:
+      <<: *airflow-env
+      PYTHONPATH: /opt/airflow/lg-streaming
+      DLQ_MAX_RATIO: ${DLQ_MAX_RATIO:-0.02}
+      LG_ML_WRITER_PASSWORD: ${LG_ML_WRITER_PASSWORD:-}
+      LG_DEMO_ML_WRITER_PASSWORD: ${LG_DEMO_ML_WRITER_PASSWORD:-}
+    volumes:
+      - ../../airflow/dags:/opt/airflow/dags:ro
+      - ../streaming/contract.py:/opt/airflow/lg-streaming/contract.py:ro
+      - airflow_task_logs:/opt/airflow/logs
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/lake:/mnt/data/lake:ro
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad_sim:/mnt/data/oulad_sim:ro
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad:/mnt/data/oulad:ro
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts:/mnt/data/artifacts:rw
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts-demo:/mnt/data/artifacts-demo:rw
+    networks: [lg_airflow_net, lg_backend_net, lg_airflow_socket_net]
+    depends_on:
+      airflow-apiserver:
+        condition: service_healthy
+      docker-socket-proxy:
+        condition: service_healthy
+      mlflow-demo-registry:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname \"$$(hostname)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
+    mem_limit: 2048m
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    container_name: lg-airflow-dag-processor
+    command: ["dag-processor"]
+    environment:
+      <<: *airflow-env
+      PYTHONPATH: /opt/airflow/lg-streaming
+    volumes:
+      - ../../airflow/dags:/opt/airflow/dags:ro
+      - ../streaming/contract.py:/opt/airflow/lg-streaming/contract.py:ro
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    mem_limit: 768m
+
+  mlflow-demo-registry:
+    image: ghcr.io/mlflow/mlflow:v3.10.1
+    platform: linux/arm64
+    profiles: [demo]
+    user: "10001:10001"
+    restart: unless-stopped
+    entrypoint: [mlflow]
+    command:
+      - server
+      - --host=0.0.0.0
+      - --workers=1
+      - --backend-store-uri=sqlite:////mlflow/registry.db
+      - --no-serve-artifacts
+      - --allowed-hosts=mlflow-demo-registry,mlflow-demo-registry:5000,127.0.0.1:5000
+    environment:
+      HOME: /mlflow
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MLFLOW_ENABLE_REMOTE_ASSISTANT: "false"
+    volumes:
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts-demo/mlflow-registry:/mlflow
+    networks: [lg_backend_net]
+    healthcheck:
+      test: [CMD, python, -I, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3).close()"]
+      interval: 15s
+      timeout: 5s
+      retries: 8
+      start_period: 30s
+    mem_limit: 512m
+    security_opt: [no-new-privileges:true]
+
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.3.0
+    platform: linux/arm64
+    container_name: lg-docker-socket-proxy
+    profiles: [demo]
+    restart: unless-stopped
+    environment:
+      CONTAINERS: "1"
+      POST: "1"
+      IMAGES: "1"
+      VERSION: "1"
+      PING: "1"
+      EVENTS: "0"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks: [lg_airflow_socket_net]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2375/_ping"]
+      interval: 15s
+      timeout: 3s
+      retries: 8
+    mem_limit: 64m
+    security_opt: [no-new-privileges:true]
+
+networks:
+  lg_airflow_net:
+    internal: true
+  lg_airflow_socket_net:
+    internal: true
+
+volumes:
+  airflow_db_data:
+    name: lg_airflow_db_data
+  airflow_task_logs:
+    name: lg_airflow_task_logs

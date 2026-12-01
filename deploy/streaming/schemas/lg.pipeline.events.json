@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lg.pipeline.events",
+  "type": "object",
+  "required": [
+    "sim_run_id",
+    "stage",
+    "status",
+    "detail",
+    "ts"
+  ],
+  "properties": {
+    "sim_run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "stage": {
+      "type": "string"
+    },
+    "status": {
+      "type": "string"
+    },
+    "detail": {
+      "type": [
+        "object",
+        "string",
+        "null"
+      ]
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "additionalProperties": false
+}

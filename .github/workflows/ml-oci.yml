@@ -35,7 +35,7 @@ jobs:
           OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
           OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
           OCI_CLI_REGION: ${{ vars.OCI_REGION }}
-          INSTANCE_ID: ${{ vars.OCI_INSTANCE_ID }}
+          INSTANCE_ID: auto
           MODE: ${{ inputs.mode }}
         run: |
           set -euo pipefail
@@ -44,6 +44,6 @@ jobs:
           trap 'rm -f "$command_file"' EXIT
           cat > "$command_file" <<EOF_COMMAND
           set -euo pipefail
-          sudo -n -u lgops -H bash -c 'set -euo pipefail; repo=/opt/learnguard/repo; export GIT_TERMINAL_PROMPT=0; if [ ! -d "\$repo/.git" ]; then git clone --quiet https://github.com/viethung12062005/learnguard-platform.git "\$repo"; fi; git -C "\$repo" fetch --quiet origin main; git -C "\$repo" checkout --quiet --force --detach origin/main; exec bash "\$repo/scripts/oci/run-ml.sh" --mode $MODE'
+          sudo -n -u lgops -H bash -c 'exec bash /opt/learnguard/scripts/oci/run-ml.sh --mode $MODE'
           EOF_COMMAND
           bash scripts/oci/remote-run.sh --instance-id "$INSTANCE_ID" --command-file "$command_file" --timeout 7200 --tail 20

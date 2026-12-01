@@ -22,6 +22,9 @@
 #
 # Environment (tests): LG_BASE, LG_LOG_DIR, LG_STATE_DIR, LG_REPO_URL
 # =============================================================================
+# SC2031: on_exit sources bootstrap-app.sh in a subshell only to borrow compose_tls (it keeps the
+# MLOps overlay); the variables are intentionally not shared back.
+# shellcheck disable=SC2031
 set -euo pipefail
 
 LG_BASE="${LG_BASE:-/opt/learnguard}"
@@ -92,8 +95,8 @@ on_exit() {
     log "Restoring ENABLE_TLS=true and TLS overlay after deploy attempt."
     set_kv ENABLE_TLS true "${ENV_FILE}" || true
     if [[ -s "${LG_BASE}/certs/fullchain.pem" ]]; then
-      docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_DIR}/docker-compose.prod.yml" \
-        -f "${COMPOSE_DIR}/docker-compose.tls.yml" up -d --no-deps frontend >/dev/null 2>&1 || true
+      # compose_tls keeps the MLOps overlay when ENABLE_MLOPS=true (bootstrap-app.sh is source-safe).
+      ( source "${LG_BASE}/scripts/oci/bootstrap-app.sh"; compose_tls up -d --no-deps frontend ) >/dev/null 2>&1 || true
     fi
   fi
   if [[ -n "${STARTED}" && -d "${LG_STATE_DIR}" ]]; then
@@ -126,7 +129,7 @@ sync_repo() {
 
   log "Syncing deploy/ and scripts/ into ${LG_BASE} (preserving .env, last_good_release.env, data/)"
   rsync -a --delete-after \
-    --exclude '.env' --exclude 'last_good_release.env' --exclude 'data/' --exclude '.htpasswd' --exclude 'preauth.inc' --exclude '.app-accounts' \
+    --exclude '.env' --exclude 'last_good_release.env' --exclude 'data/' --exclude '.htpasswd' --exclude 'preauth.inc' --exclude '.mlops-credentials' --exclude '.app-accounts' \
     "${repo}/deploy/" "${LG_BASE}/deploy/"
   rsync -a --delete-after "${repo}/scripts/" "${LG_BASE}/scripts/"
   find "${LG_BASE}/scripts" -type f -name '*.sh' -exec chmod 0755 {} +
