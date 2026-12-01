@@ -19,7 +19,7 @@ components:
   ml:
     image_name: learnguard-ml
     repo: ntk223/Data-ML-MLOPS
-    ref: "85596b2dd3e159513b470bfcb96d2992a94c7c95"
+    ref: "72c96cdfde4bbf084cc68ede500aa4f0c4e3decf"
     dockerfile: deploy/docker/Dockerfile.ml
     context_dir: Data-ML-MLOPS
   fe:
