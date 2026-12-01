@@ -57,5 +57,24 @@ Monitor OCI billing and Always Free eligibility, including Ampere OCPU/memory an
 
 - **Out of host capacity:** retry later or request OCI support; do not create extra paid resources without review.
 - **Certificate errors:** verify public DNS, port 80 and `certbot` logs; use staging while testing and respect Let's Encrypt issuance limits. Verify the timer and deploy hook before relying on automatic renewal.
-- **Run Command unavailable:** verify the plugin is RUNNING, agent connectivity, instance IAM and compartment permissions. Read the command execution state; a local polling timeout does not prove the remote command stopped.
+- **Run Command unavailable:** verify the plugin is RUNNING, agent connectivity, instance IAM and compartment permissions. Read the command execution state; a local polling timeout does not prove the remote command stopped. A command stuck in `ACCEPTED` with `poll ... 404 NotAuthorizedOrNotFound` in `/var/log/oracle-cloud-agent/plugins/runcommand/runcommand.log` means the VM does not match the Run Command dynamic group (it must match the instance OCID); after fixing IAM run `sudo snap restart oracle-cloud-agent`, because the agent's circuit breaker waits hours before retrying.
 - **SSH closed:** Run Command uses the OCI API and agent, so CI has no need for SSH ingress. Restore access only under the operator's separate access policy.
+
+## Pre-auth Basic Auth (until JWT auth ships)
+
+The deployed backend has no authentication (no `/auth/*` routes; `AUTH_REQUIRED` is not read), so the whole HTTPS site, including `/api/*`, sits behind one nginx Basic Auth realm (`deploy/docker/preauth-basic.inc`). `/healthz` stays open, and requests from `127.0.0.1` on the VM are exempt so smoke tests keep working. Remove the `include` in `nginx.fe.tls.conf` and the two mounts in `docker-compose.tls.yml` once BE-08/BE-09 are live.
+
+`bootstrap-app.sh --phase env` creates the credentials on the first deploy and never rotates them. They live in `/opt/learnguard/preauth/` (outside `deploy/`, which `run-deploy.sh` rsyncs with `--delete-after`). Read them once over SSH as `lgops`, store them in a password manager, and do not paste them into chat, issues or CI logs:
+
+```bash
+sudo -u lgops cat /opt/learnguard/preauth/credentials
+```
+
+Expected: `PREAUTH_USER=learnguard` and `PREAUTH_PASSWORD=<32 hex>`. Verify from any machine:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://161-118-219-146.sslip.io/api/predictions/stats   # 401
+curl -s -o /dev/null -w '%{http_code}\n' https://161-118-219-146.sslip.io/healthz                  # 200
+```
+
+To rotate, delete `/opt/learnguard/preauth/credentials` on the VM and deploy again (a new password is generated and the htpasswd rewritten); `docker exec lg-frontend nginx -s reload` is not needed because nginx re-reads the file per request. Because the browser caches Basic Auth per realm, close the tab or use a private window after a rotation.
