@@ -130,6 +130,35 @@ phase_preauth() (
   fi
 )
 
+# Seed account credentials (advisor/admin). Never prints values, never overwrites existing ones.
+# .app-accounts holds "email:password" lines (0600) so the operator can read them once over SSH.
+# The passwords go to .env (SEED_*_PASSWORD) and are consumed by the idempotent seed-users job
+# that run-deploy.sh runs after each deploy.
+phase_app_accounts() (
+  umask 077
+  local accounts="${COMPOSE_DIR}/.app-accounts"
+  local role up email password saved
+  for role in advisor admin; do
+    up="$(tr '[:lower:]' '[:upper:]' <<< "${role}")"
+    email="$(get_kv "SEED_${up}_EMAIL" "${ENV_FILE}")"
+    [[ -n "${email}" ]] || email="${role}@learnguard.vn"
+    password="$(get_kv "SEED_${up}_PASSWORD" "${ENV_FILE}")"
+    if [[ -z "${password}" ]]; then
+      # Recover from an interrupted run: reuse the password already saved for this email.
+      saved=""
+      [[ -f "${accounts}" ]] && saved="$(awk -F: -v e="${email}" '$1 == e { print substr($0, length(e) + 2); exit }' "${accounts}")"
+      password="${saved:-$(openssl rand -hex 12)}"
+      if [[ -z "${saved}" ]]; then
+        touch "${accounts}"; chmod 0600 "${accounts}"
+        printf '%s:%s\n' "${email}" "${password}" >> "${accounts}"
+      fi
+      set_kv "SEED_${up}_PASSWORD" "${password}" "${ENV_FILE}"
+      log "Generated ${role} password (stored in .env and .app-accounts, value redacted)."
+    fi
+    set_kv "SEED_${up}_EMAIL" "${email}" "${ENV_FILE}"
+  done
+)
+
 phase_env() {
   if [[ ! -f "${ENV_FILE}" ]]; then
     [[ -f "${TEMPLATE_FILE}" ]] || die "Template not found: ${TEMPLATE_FILE}"
@@ -170,6 +199,7 @@ phase_env() {
   done < "${ENV_FILE}"
   [[ "${#bad[@]}" -eq 0 ]] || die "Unresolved placeholder(s) in .env: ${bad[*]}"
   phase_preauth
+  phase_app_accounts
   log "env phase done."
 }
 

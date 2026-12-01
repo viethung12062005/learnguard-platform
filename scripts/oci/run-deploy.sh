@@ -126,10 +126,22 @@ sync_repo() {
 
   log "Syncing deploy/ and scripts/ into ${LG_BASE} (preserving .env, last_good_release.env, data/)"
   rsync -a --delete-after \
-    --exclude '.env' --exclude 'last_good_release.env' --exclude 'data/' --exclude '.htpasswd' --exclude 'preauth.inc' \
+    --exclude '.env' --exclude 'last_good_release.env' --exclude 'data/' --exclude '.htpasswd' --exclude 'preauth.inc' --exclude '.app-accounts' \
     "${repo}/deploy/" "${LG_BASE}/deploy/"
   rsync -a --delete-after "${repo}/scripts/" "${LG_BASE}/scripts/"
   find "${LG_BASE}/scripts" -type f -name '*.sh' -exec chmod 0755 {} +
+}
+
+# Idempotent account seeding (advisor/admin). Output is stored by OCI Run Command: only the
+# seeder's own status lines (<created|exists> <email>) are shown, never the environment.
+seed_users() {
+  local out rc=0
+  log "Seeding application accounts (idempotent)."
+  out="$(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_DIR}/docker-compose.prod.yml" \
+    --profile ops run --rm -T seed-users 2>&1)" || rc=$?
+  # Drop compose noise; the seeder prints no secrets, but keep output bounded.
+  printf '%s\n' "${out}" | grep -Ei '^(created|exists|updated|skipped)|error|could not|must' | head -n 20 || true
+  [[ "${rc}" -eq 0 ]] || die "seed-users failed (exit ${rc}); see the lines above."
 }
 
 check_https() {
@@ -206,6 +218,8 @@ main() {
 
   "${LG_BASE}/scripts/cd/deploy-do.sh" --compose-dir "${COMPOSE_DIR}" \
     --api-image "${API_IMAGE}" --fe-image "${FE_IMAGE}" --ml-image "${ML_IMAGE}"
+
+  seed_users
 
   "${bootstrap}" --phase tls "${bs_args[@]}"
   TLS_FLIPPED=false   # the tls phase already set ENABLE_TLS=true and re-applied the overlay
