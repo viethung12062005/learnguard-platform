@@ -80,6 +80,10 @@ services:
       DATABASE_URL: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
       LEARNGUARD_PG_DSN: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
+      LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
+      LOGIN_WINDOW_SECONDS: ${LOGIN_WINDOW_SECONDS:-900}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,https://learnguard.example.com}
       LLM_MODEL: ${LLM_MODEL:-openrouter/google/gemini-2.5-flash:free}
       LLM_API_BASE: ${LLM_API_BASE:-https://openrouter.ai/api/v1}
@@ -109,6 +113,39 @@ services:
       start_period: 20s
     mem_limit: 1024m
     cpus: 1.0
+    security_opt:
+      - no-new-privileges:true
+
+  # One-shot account seeding (idempotent): docker compose --profile ops run --rm seed-users
+  seed-users:
+    image: ${LG_API_IMAGE:-ghcr.io/viethung12062005/learnguard-api:latest}
+    container_name: lg-seed-users
+    profiles:
+      - ops
+    restart: "no"
+    logging: *default-logging
+    depends_on:
+      postgres:
+        condition: service_healthy
+      db-migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
+      LEARNGUARD_PG_DSN: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+      SEED_ADVISOR_EMAIL: ${SEED_ADVISOR_EMAIL:-advisor@learnguard.vn}
+      SEED_ADVISOR_PASSWORD: ${SEED_ADVISOR_PASSWORD:-}
+      SEED_ADVISOR_NAME: ${SEED_ADVISOR_NAME:-}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@learnguard.vn}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-}
+      SEED_ADMIN_NAME: ${SEED_ADMIN_NAME:-}
+      SEED_FORCE: ${SEED_FORCE:-false}
+    command: ["python", "-m", "learnguard_backend.seed_users"]
+    networks:
+      - lg_backend_net
+    mem_limit: 512m
+    cpus: 0.5
     security_opt:
       - no-new-privileges:true
 
