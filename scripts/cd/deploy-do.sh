@@ -170,8 +170,14 @@ fi
 # -----------------------------------------------------------------------------
 # 1. Record current release into last_good_release.env before modifying stack
 # -----------------------------------------------------------------------------
-log "1/7 Saving previous known-good release pointers to ${LAST_GOOD_FILE}..."
-if [[ "${DRY_RUN}" == "false" ]]; then
+log "1/7 Checking previous known-good release pointers in ${LAST_GOOD_FILE}..."
+# The pointer is promoted only after a deploy passes its smoke test (end of this script). It is
+# seeded here only when it does not exist yet: .env is overwritten with the target images before
+# they are pulled, so after a failed deploy it holds images that never ran and must not become
+# the rollback target of the next attempt.
+if [[ "${DRY_RUN}" == "false" && -s "${LAST_GOOD_FILE}" ]]; then
+  log "Keeping the existing last_good_release.env (updated only after a successful deploy)."
+elif [[ "${DRY_RUN}" == "false" ]]; then
   if [[ -n "${PREV_API_IMAGE}" && -n "${PREV_FE_IMAGE}" ]] \
      && ! is_placeholder_digest "${PREV_API_IMAGE}" \
      && ! is_placeholder_digest "${PREV_FE_IMAGE}"; then
@@ -356,6 +362,18 @@ else
   if ! "${SCRIPT_DIR}/smoke-test.sh" --base-url "http://127.0.0.1:${HTTP_CHECK_PORT}"; then
     trigger_auto_rollback "post_deploy_smoke_test_failure"
   fi
+fi
+
+# The smoke test passed: only now do these images become the rollback target.
+if [[ "${DRY_RUN}" == "false" ]]; then
+  cat > "${LAST_GOOD_FILE}" <<EOF
+# Saved automatically by deploy-do.sh after a successful deploy at $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+LG_API_IMAGE=${TARGET_API_IMAGE}
+LG_FE_IMAGE=${TARGET_FE_IMAGE}
+LG_ML_IMAGE=${TARGET_ML_IMAGE}
+EOF
+  chmod 0600 "${LAST_GOOD_FILE}"
+  log "Recorded the deployed images as the last known-good release."
 fi
 
 log "SUCCESS: Production deployment verified and healthy."

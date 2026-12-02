@@ -176,8 +176,13 @@ fi
 # 4. Predictions stats endpoint
 check_status "api-predictions-stats" "${BASE_URL}/api/predictions/stats" "${DATA_CODES}" "${TMP_HDR}"
 
-# 5. Evaluations scorecard endpoint (must return HTTP 200)
-check_status "api-evaluations" "${BASE_URL}/api/evaluations" "${DATA_CODES}" "${TMP_HDR}"
+# 5. Evaluations scorecard endpoint: admin only (an advisor gets 403)
+if [[ -s "${ADMIN_HDR}" ]]; then
+  check_status "api-evaluations" "${BASE_URL}/api/evaluations" "200" "${ADMIN_HDR}"
+  check_status "api-evaluations-advisor-forbidden" "${BASE_URL}/api/evaluations" "403" "${TMP_HDR}"
+else
+  check_status "api-evaluations" "${BASE_URL}/api/evaluations" "200,401,403"
+fi
 
 # 6. Audit logs endpoint
 if [[ -s "${ADMIN_HDR}" ]]; then
