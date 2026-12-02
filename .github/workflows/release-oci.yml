@@ -223,6 +223,13 @@ jobs:
               exit 1
             fi
             ref="${repo}@${digest}"
+            # The VM is Ampere ARM: refuse an image without linux/arm64 (e.g. an amd64 build that
+            # another workflow pushed to the same :sha tag) instead of failing later at `docker pull`.
+            img="$(docker buildx imagetools inspect "${ref}" --format '{{json .Image}}')"
+            if ! jq -e 'if has("architecture") then .architecture == "arm64" else (keys | any(startswith("linux/arm64"))) end' <<<"${img}" >/dev/null; then
+              echo "::error::${comp} image ${ref} has no linux/arm64 variant; the :${GITHUB_SHA} tag was overwritten by a non-arm64 build"
+              exit 1
+            fi
             echo "${comp}_image=${ref}" >> "${GITHUB_OUTPUT}"
             echo "- \`${comp}\`: \`${ref}\`" >> "${GITHUB_STEP_SUMMARY}"
           done
