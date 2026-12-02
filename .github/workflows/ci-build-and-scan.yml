@@ -83,12 +83,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Changes once a day: busts the cached OS-upgrade layer so new security fixes are picked up.
+      - name: OS patch date
+        id: patch
+        run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
       - name: Build Docker image for Trivy scan
         uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context_dir }}
           file: ${{ matrix.dockerfile }}
           load: true
+          build-args: OS_PATCH_DATE=${{ steps.patch.outputs.date }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image_name }}:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -111,6 +117,7 @@ jobs:
           context: ${{ matrix.context_dir }}
           file: ${{ matrix.dockerfile }}
           push: true
+          build-args: OS_PATCH_DATE=${{ steps.patch.outputs.date }}
           tags: |
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image_name }}:${{ github.sha }}
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/${{ matrix.image_name }}:latest

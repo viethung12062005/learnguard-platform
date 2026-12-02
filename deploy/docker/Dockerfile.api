@@ -39,8 +39,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Remove system setuptools/wheel/ensurepip outside /opt/venv so Trivy does not flag Debian's base python3-setuptools
-RUN apt-get update && \
+# Remove system setuptools/wheel/ensurepip outside /opt/venv so Trivy does not flag Debian's base python3-setuptools.
+# CI passes OS_PATCH_DATE (changes daily) so the layer cache cannot keep serving an old `apt-get upgrade`.
+ARG OS_PATCH_DATE=unset
+RUN echo "os patch date: ${OS_PATCH_DATE}" && \
+    apt-get update && \
     apt-get upgrade -y --no-install-recommends && \
     rm -rf /var/lib/apt/lists/* && \
     find /usr /lib -name "*setuptools*" -exec rm -rf {} + 2>/dev/null || true && \
