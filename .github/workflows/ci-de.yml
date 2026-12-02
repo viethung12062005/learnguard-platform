@@ -8,6 +8,7 @@ on:
       - deploy/mlops/**
       - deploy/ml/**
       - deploy/digitalocean/docker-compose.*.yml
+      - docs/demo/**
       - tests/**
       - scripts/oci/demo.sh
       - .github/workflows/ci-de.yml
@@ -20,6 +21,7 @@ on:
       - deploy/mlops/**
       - deploy/ml/**
       - deploy/digitalocean/docker-compose.*.yml
+      - docs/demo/**
       - tests/**
       - scripts/oci/demo.sh
       - .github/workflows/ci-de.yml
@@ -52,10 +54,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          find deploy/streaming airflow deploy/mlops tests/{streaming,airflow,mlops,ml_tracking} \
+          find deploy/streaming airflow deploy/mlops tests/{streaming,airflow,mlops,ml_tracking,demo} \
             -type f -name '*.py' -print0 | xargs -0 -r python3 -I -m py_compile
           python3 -I -m py_compile deploy/ml/{retrain_pipeline,mlflow_tracking}.py
-          for suite in streaming airflow mlops ml_tracking; do
+          for suite in streaming airflow mlops ml_tracking demo; do
             python3 -I -m unittest discover -s "tests/$suite" -v
           done
       - name: Validate combined production and demo Compose overlays
