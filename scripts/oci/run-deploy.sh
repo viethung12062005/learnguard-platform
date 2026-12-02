@@ -100,7 +100,20 @@ on_exit() {
     write_status "${STATUS}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
   fi
   log "Finished with status=${STATUS} (exit ${rc})."
+  summary "${rc}"
   exit "${rc}"
+}
+
+# OCI Run Command keeps only the first ~1 KB of stdout, so the full log goes to ${logfile}
+# and this short summary (status plus the last errors) goes to the original stdout (fd 3).
+summary() {
+  [[ -n "${LOGFILE:-}" && -r "${LOGFILE}" ]] || return 0
+  {
+    printf '[run-deploy] status=%s exit=%s sha=%.12s\n' "${STATUS}" "$1" "${SHA}"
+    grep -E 'ERROR|FAIL|CRITICAL|rollback' "${LOGFILE}" | tail -n 3 | cut -c1-130
+    printf -- '-- log: %s\n' "${LOGFILE##*/}"
+    tail -n 2 "${LOGFILE}" | cut -c1-130
+  } >&3 2>/dev/null || true
 }
 
 # --- steps -------------------------------------------------------------------
@@ -130,18 +143,6 @@ sync_repo() {
     "${repo}/deploy/" "${LG_BASE}/deploy/"
   rsync -a --delete-after "${repo}/scripts/" "${LG_BASE}/scripts/"
   find "${LG_BASE}/scripts" -type f -name '*.sh' -exec chmod 0755 {} +
-}
-
-# Idempotent account seeding (advisor/admin). Output is stored by OCI Run Command: only the
-# seeder's own status lines (<created|exists> <email>) are shown, never the environment.
-seed_users() {
-  local out rc=0
-  log "Seeding application accounts (idempotent)."
-  out="$(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_DIR}/docker-compose.prod.yml" \
-    --profile ops run --rm -T seed-users 2>&1)" || rc=$?
-  # Drop compose noise; the seeder prints no secrets, but keep output bounded.
-  printf '%s\n' "${out}" | grep -Ei '^(created|exists|updated|skipped)|error|could not|must' | head -n 20 || true
-  [[ "${rc}" -eq 0 ]] || die "seed-users failed (exit ${rc}); see the lines above."
 }
 
 check_https() {
@@ -193,16 +194,18 @@ main() {
   fi
 
   ensure_dir "${LG_LOG_DIR}"; ensure_dir "${LG_STATE_DIR}"; ensure_dir "${LG_BASE}"
-  local logfile="${LG_LOG_DIR}/deploy-${SHA}.log"
-  exec > >(tee -a "${logfile}") 2>&1
+  LOGFILE="${LG_LOG_DIR}/deploy-${SHA}.log"
+  exec 3>&1
+  exec >>"${LOGFILE}" 2>&1
 
   exec 9>"${LG_STATE_DIR}/deploy.lock"
-  flock -w 120 9 || die "Another deployment is running (lock held > 120s)"
+  flock -w 120 9 || { echo "[run-deploy] Another deployment is running (lock held > 120s)" >&3; die "Another deployment is running (lock held > 120s)"; }
 
   STARTED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   trap on_exit EXIT
   write_status running ""
-  log "Deploying ${SHA} to ${HOST} (log: ${logfile})"
+  log "Deploying ${SHA} to ${HOST} (log: ${LOGFILE})"
+  printf '[run-deploy] deploying %.12s\n' "${SHA}" >&3
 
   sync_repo
   local bootstrap="${LG_BASE}/scripts/oci/bootstrap-app.sh"
@@ -218,8 +221,6 @@ main() {
 
   "${LG_BASE}/scripts/cd/deploy-do.sh" --compose-dir "${COMPOSE_DIR}" \
     --api-image "${API_IMAGE}" --fe-image "${FE_IMAGE}" --ml-image "${ML_IMAGE}"
-
-  seed_users
 
   "${bootstrap}" --phase tls "${bs_args[@]}"
   TLS_FLIPPED=false   # the tls phase already set ENABLE_TLS=true and re-applied the overlay
