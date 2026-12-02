@@ -3,7 +3,18 @@ set -euo pipefail
 umask 077
 
 usage() {
-  echo "Usage: demo.sh up|down|status|reset [all|RUN_ID]|scenario <name> [--week N] [--magnitude X] [--run-id ID]"
+  cat <<'EOF'
+Usage: demo.sh <command> [args]
+  up | down | status
+  reset [all|RUN_ID]
+  scenario <name> [--week N] [--magnitude X] [--run-id ID]
+  journey-prep
+  llm-fail on|off
+  fault api|db|frontend [--crash] --yes
+        (default: docker stop, needs 'recover'; --crash: docker kill, the container restarts by itself)
+  recover
+  health
+EOF
 }
 
 fail() { printf '[demo] %s\n' "$*" >&2; exit 1; }
@@ -13,9 +24,14 @@ scenario=""
 week=""
 magnitude=""
 run_id=""
+llm_fail_mode=""
+fault_target=""
+fault_yes=false
+fault_crash=false
+
 case "$action" in
   -h|--help) usage; exit 0 ;;
-  up|down|status) [[ $# == 1 ]] || fail "$(usage)" ;;
+  up|down|status|journey-prep|recover|health) [[ $# == 1 ]] || fail "$(usage)" ;;
   reset)
     [[ $# -le 2 ]] || fail "$(usage)"
     run_id="${2-all}"
@@ -48,6 +64,31 @@ case "$action" in
     fi
     [[ "$run_id" != all && "$run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]] || fail "Invalid or reserved run ID."
     ;;
+  llm-fail)
+    [[ $# == 2 ]] || fail "$(usage)"
+    llm_fail_mode="$2"
+    case "$llm_fail_mode" in
+      on|off) ;;
+      *) fail "llm-fail requires 'on' or 'off'. $(usage)" ;;
+    esac
+    ;;
+  fault)
+    [[ $# -ge 2 && $# -le 4 ]] || fail "$(usage)"
+    fault_target="$2"
+    case "$fault_target" in
+      api|db|frontend) ;;
+      *) fail "Unknown fault target '${fault_target}'. Use api, db, or frontend." ;;
+    esac
+    shift 2
+    while (( $# )); do
+      case "$1" in
+        --yes) fault_yes=true ;;
+        --crash) fault_crash=true ;;
+        *) fail "Unknown option '$1'. $(usage)" ;;
+      esac
+      shift
+    done
+    ;;
   *) fail "$(usage)" ;;
 esac
 
@@ -60,6 +101,8 @@ fi
 compose_dir="$repo/deploy/digitalocean"
 live_dir="$base/deploy/digitalocean"
 env_file="$live_dir/.env"
+accounts_file="${LG_APP_ACCOUNTS:-$live_dir/.app-accounts}"
+llm_fail_override="$live_dir/docker-compose.demo-llm-fail.yml"
 log_dir="${LG_LOG_DIR:-/var/log/learnguard}"
 dag_id=learnguard_drift_retrain
 SUDO=()
@@ -68,9 +111,19 @@ if [[ "$EUID" -ne 0 ]]; then SUDO=(sudo -n); fi
 [[ -r "$env_file" ]] || fail "Production .env is missing. Deploy the app first."
 mkdir -p "$log_dir"
 log="$(mktemp "$log_dir/demo-$action-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log")"
+cleanup_files=()
 exec 3>&1
 exec >>"$log" 2>&1
-trap 'rc=$?; if (( rc != 0 )); then printf "[demo] FAILED %s log=%s\n" "$action" "$log" >&3; fi' EXIT
+on_exit() {
+  local rc=$?
+  if (( ${#cleanup_files[@]} > 0 )); then
+    rm -f -- "${cleanup_files[@]}"
+  fi
+  if (( rc != 0 )); then
+    printf '[demo] FAILED %s log=%s\n' "$action" "$log" >&3
+  fi
+}
+trap on_exit EXIT
 
 exec 9>"$base/.demo.lock"
 if ! flock -n 9; then
@@ -107,12 +160,13 @@ lock_ml() {
   fi
 }
 
-compose=(docker compose --project-name learnguard-prod --project-directory "$compose_dir"
+base_compose=(docker compose --project-name learnguard-prod --project-directory "$compose_dir"
   --env-file "$env_file" -f "$compose_dir/docker-compose.prod.yml")
 if [[ "$(get_env ENABLE_TLS)" == true ]]; then
-  compose+=(-f "$compose_dir/docker-compose.tls.yml")
+  base_compose+=(-f "$compose_dir/docker-compose.tls.yml")
 fi
-compose+=(
+compose=(
+  "${base_compose[@]}"
   -f "$compose_dir/docker-compose.mlops.yml"
   -f "$compose_dir/docker-compose.demo-stream.yml"
   -f "$compose_dir/docker-compose.demo-airflow.yml"
@@ -122,12 +176,85 @@ export COMPOSE_IGNORE_ORPHANS=true
 
 # Work from the current checked-out overlays while retaining the live project's name and .env.
 # Select the opt-in services by profile so init service names stay owned by their overlays.
-demo_names="$("${compose[@]}" config --format json | jq -re '
-  [.services | to_entries[] | select((.value.profiles // []) | index("demo")) | .key]
-  | select(length > 0) | .[]
-')"
-mapfile -t demo_services <<< "$demo_names"
+demo_services=()
+load_demo_services() {
+  local demo_names
+  demo_names="$("${compose[@]}" config --format json | jq -re '
+    [.services | to_entries[] | select((.value.profiles // []) | index("demo")) | .key]
+    | select(length > 0) | .[]
+  ')"
+  mapfile -t demo_services <<< "$demo_names"
+}
 mlops_services=(mlflow prometheus alertmanager grafana ml-exporter node-exporter cadvisor)
+core_containers=(lg-postgres lg-api lg-frontend)
+
+api_base=""
+ui_base=""
+resolve_urls() {
+  local host http_port
+  host="$(get_env SERVER_NAME)"
+  host="${host:-${LG_DEMO_HOST:-}}"
+  http_port="$(get_env HTTP_PORT)"
+  http_port="${http_port:-80}"
+  if [[ -n "${LG_DEMO_BASE_URL:-}" ]]; then
+    api_base="${LG_DEMO_BASE_URL%/}"
+  elif [[ "$(get_env ENABLE_TLS)" == true && "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]; then
+    api_base="https://${host}"
+  else
+    api_base="http://127.0.0.1:${http_port}"
+  fi
+  if [[ "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]; then
+    ui_base="https://${host}"
+  else
+    ui_base="$api_base"
+  fi
+}
+
+advisor_email=""
+advisor_pw=""
+read_advisor_credentials() {
+  [[ -r "$accounts_file" ]] || return 1
+  local want_email line_email line_pw
+  want_email="$(get_env SEED_ADVISOR_EMAIL)"
+  want_email="${want_email:-advisor@learnguard.vn}"
+  advisor_email=""
+  advisor_pw=""
+  while IFS=: read -r line_email line_pw || [[ -n "$line_email" ]]; do
+    [[ -z "$line_email" || "$line_email" == \#* ]] && continue
+    if [[ "$line_email" == "$want_email" && -n "$line_pw" ]]; then
+      advisor_email="$line_email"
+      advisor_pw="$line_pw"
+      return 0
+    fi
+    if [[ -z "$advisor_email" && -n "$line_pw" ]]; then
+      advisor_email="$line_email"
+      advisor_pw="$line_pw"
+    fi
+  done < "$accounts_file"
+  [[ -n "$advisor_email" && -n "$advisor_pw" ]]
+}
+
+# login_advisor HDR_FILE -> echoes HTTP status; writes Bearer header to HDR_FILE (0600).
+# Credentials travel via stdin (-K -), never argv, stdout, or log files.
+login_advisor() {
+  local hdr_file="$1" tmp_login code bearer
+  tmp_login="$(mktemp)"
+  cleanup_files+=("$tmp_login")
+  code="$(jq -nr --arg e "$advisor_email" --arg p "$advisor_pw" \
+      '"data = " + ({email:$e,password:$p} | tojson | tojson)' |
+    curl -sS -K - -o "$tmp_login" -w '%{http_code}' --max-time 15 \
+      -H 'Content-Type: application/json' "${api_base}/api/auth/login" || echo "000")"
+  if [[ "$code" == "200" ]]; then
+    bearer="$(jq -r '.access_token // .token // empty' "$tmp_login" 2>/dev/null || true)"
+    if [[ -n "$bearer" ]]; then
+      printf 'Authorization: Bearer %s\n' "$bearer" > "$hdr_file"
+    else
+      code="200-no-token"
+    fi
+  fi
+  : > "$tmp_login"
+  echo "$code"
+}
 
 print_urls() {
   local host
@@ -143,6 +270,7 @@ print_urls() {
 
 case "$action" in
   up)
+    load_demo_services
     for key in AIRFLOW_ADMIN_PASSWORD AIRFLOW_FERNET_KEY AIRFLOW_SECRET_KEY AIRFLOW_JWT_SECRET AIRFLOW_DB_PASSWORD LG_DEMO_ML_WRITER_PASSWORD; do
       if [[ -z "$(get_env "$key")" ]]; then
         printf '[demo] Set %s in the production .env before starting Airflow.\n' "$key" >&3
@@ -176,6 +304,7 @@ SQL
     print_urls
     ;;
   down)
+    load_demo_services
     "${compose[@]}" stop "${demo_services[@]}"
     if [[ "$(get_env ENABLE_MLOPS)" != true ]]; then
       "${compose[@]}" stop "${mlops_services[@]}"
@@ -194,6 +323,7 @@ SQL
     printf 'Last demo ML run (id/status/outcome/drift/max_psi/champion) %.230s\nLog %s\n' "$summary" "$log" >&3
     ;;
   reset)
+    load_demo_services
     lock_ml
     "${compose[@]}" stop "${demo_services[@]}"
     docker exec -i lg-postgres bash -s -- reset < "$repo/airflow/config/demo_db.sh"
@@ -235,5 +365,200 @@ SQL
     printf '[demo] Stream replay sent for id=%s\n' "$run_id" >&3
     print_urls
     echo "Follow the run ID in Airflow Graph, then check Kafka pipeline events and Grafana/MLflow." >&3
+    ;;
+  journey-prep)
+    resolve_urls
+    if ! read_advisor_credentials; then
+      echo "[demo] Cannot read advisor credentials from $accounts_file." >&3
+      exit 1
+    fi
+    hdr_file="$(mktemp)"
+    body_file="$(mktemp)"
+    cleanup_files+=("$hdr_file" "$body_file")
+    login_code="$(login_advisor "$hdr_file")"
+    if [[ "$login_code" != "200" ]]; then
+      printf '[demo] Advisor login failed at %s/api/auth/login (HTTP %s).\n' "$api_base" "$login_code" >&3
+      exit 1
+    fi
+    printf '[demo] Journey sample students (authenticated as %s; credentials redacted)\n' "$advisor_email" >&3
+    printf 'Queue: %s/ | Overview: %s/overview\n' "$ui_base" "$ui_base" >&3
+    sample_specs=(
+      "high_risk_scored|status=scored&order_by=risk_score&limit=1"
+      "manual_review|status=manual_review&order_by=uncertainty&limit=1"
+      "insufficient_data|status=insufficient_data&order_by=risk_score&limit=1"
+    )
+    for spec in "${sample_specs[@]}"; do
+      IFS='|' read -r label query <<< "$spec"
+      http_code="$(curl -sS -o "$body_file" -w '%{http_code}' --max-time 15 \
+        -H "@${hdr_file}" "${api_base}/api/predictions?${query}" || echo "000")"
+      if [[ "$http_code" != "200" ]]; then
+        printf '  %-18s ERROR (HTTP %s)\n' "$label" "$http_code" >&3
+        exit 1
+      fi
+      line="$(jq -r --arg ui "$ui_base" '
+        if (.items | length) == 0 then
+          "none"
+        else
+          .items[0] |
+          "\(.code_module)/\(.code_presentation)/\(.student_key)\tstatus=\(.status) risk=\(.risk_score // "-") unc=\(.uncertainty // "-") reason=\(.review_reason // "-")\t\($ui)/predictions/\(.code_module)/\(.code_presentation)/\(.student_key)"
+        end
+      ' "$body_file")"
+      if [[ "$line" == "none" ]]; then
+        printf '  %-18s (no matching predictions found)\n' "$label" >&3
+      else
+        IFS=$'\t' read -r key meta url <<< "$line"
+        printf '  %-18s %s | %s\n    URL: %s\n' "$label" "$key" "$meta" "$url" >&3
+      fi
+    done
+    ;;
+  llm-fail)
+    if [[ "$llm_fail_mode" == "on" ]]; then
+      if [[ -f "$llm_fail_override" ]]; then
+        printf '[demo] llm-fail is already on (override present: %s); no changes.\n' "$llm_fail_override" >&3
+        exit 0
+      fi
+      cat > "$llm_fail_override" <<'YAML'
+# Temporary demo override created by scripts/oci/demo.sh llm-fail on.
+# Remove via: scripts/oci/demo.sh llm-fail off
+services:
+  api:
+    environment:
+      LLM_API_KEY: "demo-llm-fail-unreachable"
+      LLM_API_BASE: "http://127.0.0.1:9"
+      LLM_FALLBACK_MODEL: ""
+      LLM_FALLBACK_API_BASE: ""
+      LLM_TIMEOUT_SECONDS: "3"
+      LLM_MAX_RETRIES: "0"
+YAML
+      "${base_compose[@]}" -f "$llm_fail_override" up -d --no-deps --force-recreate --wait api
+      printf '[demo] llm-fail ENABLED: wrote %s and recreated api only (LLM_API_BASE=http://127.0.0.1:9, timeout=3s, retries=0).\n' "$llm_fail_override" >&3
+      echo "[demo] Expected API result: POST /api/briefs/generate -> HTTP 200 with status=fallback_review (limitations: llm_error)." >&3
+      echo "[demo] Restore with: scripts/oci/demo.sh llm-fail off" >&3
+    else
+      if [[ ! -f "$llm_fail_override" ]]; then
+        echo "[demo] llm-fail is already off; no changes." >&3
+        exit 0
+      fi
+      rm -f -- "$llm_fail_override"
+      "${base_compose[@]}" up -d --no-deps --force-recreate --wait api
+      printf '[demo] llm-fail DISABLED: removed %s and recreated api with original .env settings.\n' "$llm_fail_override" >&3
+    fi
+    ;;
+  fault)
+    case "$fault_target" in
+      api) container="lg-api" ;;
+      db) container="lg-postgres" ;;
+      frontend) container="lg-frontend" ;;
+    esac
+    if [[ "$fault_yes" != true ]]; then
+      printf '[demo] REFUSED: fault %s requires --yes.\n' "$fault_target" >&3
+      if [[ "$fault_crash" == true ]]; then
+        printf '[demo] Would run: docker kill %s (a crash: restart: unless-stopped restarts it by itself; data and volumes are NOT removed).\n' "$container" >&3
+        printf '[demo] Re-run with: scripts/oci/demo.sh fault %s --crash --yes\n' "$fault_target" >&3
+      else
+        printf '[demo] Would run: docker stop %s (data and volumes are NOT removed).\n' "$container" >&3
+        echo "[demo] Note: docker stop disables restart: unless-stopped until you run 'scripts/oci/demo.sh recover'." >&3
+        printf '[demo] Re-run with: scripts/oci/demo.sh fault %s --yes\n' "$fault_target" >&3
+      fi
+      exit 1
+    fi
+    if [[ "$fault_crash" == true ]]; then
+      printf '[demo] Injecting a crash: killing %s (volumes/data preserved)...\n' "$container" >&3
+      docker kill "$container"
+      printf '[demo] Killed %s. Docker should restart it by itself (restart: unless-stopped); watch with: scripts/oci/demo.sh health\n' "$container" >&3
+    else
+      printf '[demo] Injecting controlled fault: stopping %s (volumes/data preserved)...\n' "$container" >&3
+      docker stop "$container"
+      printf '[demo] Stopped %s. Inspect impact with: scripts/oci/demo.sh health\n' "$container" >&3
+      echo "[demo] Note: restart: unless-stopped will NOT auto-restart a stopped container; restore with: scripts/oci/demo.sh recover" >&3
+    fi
+    ;;
+  recover)
+    health_timeout="${LG_HEALTH_TIMEOUT:-60}"
+    for container in "${core_containers[@]}"; do
+      running="$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || echo missing)"
+      if [[ "$running" == "missing" ]]; then
+        printf '[demo] WARNING: container %s not found; skipping.\n' "$container" >&3
+        continue
+      fi
+      if [[ "$running" != "true" ]]; then
+        printf '[demo] Starting stopped container %s...\n' "$container" >&3
+        docker start "$container"
+      else
+        printf '[demo] Container %s is already running.\n' "$container" >&3
+      fi
+      waited=0
+      while true; do
+        state="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container" 2>/dev/null || echo unknown)"
+        if [[ "$state" == "healthy" || "$state" == "running" ]]; then
+          printf '[demo] Container %s is %s.\n' "$container" "$state" >&3
+          break
+        fi
+        if (( waited >= health_timeout )); then
+          printf '[demo] Timed out waiting for %s to become healthy (last state: %s).\n' "$container" "$state" >&3
+          exit 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+      done
+    done
+    echo "[demo] Recovery complete: core containers are healthy." >&3
+    ;;
+  health)
+    resolve_urls
+    overall="HEALTHY"
+    printf '[demo] Health check (%s)\n' "$api_base" >&3
+    echo "Containers:" >&3
+    for container in "${core_containers[@]}"; do
+      state="$(docker inspect --format '{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' "$container" 2>/dev/null || echo missing)"
+      printf '  %-14s %s\n' "$container" "$state" >&3
+      if [[ "$state" != "running/healthy" && "$state" != "running" ]]; then
+        overall="DEGRADED"
+      fi
+    done
+
+    tmp_body="$(mktemp)"
+    cleanup_files+=("$tmp_body")
+    echo "HTTP checks:" >&3
+
+    hz_code="$(curl -sS -o "$tmp_body" -w '%{http_code}' --max-time 5 "${api_base}/healthz" || echo "000")"
+    printf '  %-24s HTTP %s\n' "/healthz" "$hz_code" >&3
+    [[ "$hz_code" == "200" ]] || overall="DEGRADED"
+
+    api_code="$(curl -sS -o "$tmp_body" -w '%{http_code}' --max-time 5 "${api_base}/api/health" || echo "000")"
+    if [[ "$api_code" == "200" ]]; then
+      api_detail="$(jq -r '"db=" + (.dependencies.database // "?") + " llm=" + (.dependencies.llm // "?")' "$tmp_body" 2>/dev/null || echo "unparseable")"
+      printf '  %-24s HTTP %s (%s)\n' "/api/health" "$api_code" "$api_detail" >&3
+    else
+      printf '  %-24s HTTP %s\n' "/api/health" "$api_code" >&3
+      overall="DEGRADED"
+    fi
+
+    if read_advisor_credentials; then
+      hdr_file="$(mktemp)"
+      cleanup_files+=("$hdr_file")
+      login_code="$(login_advisor "$hdr_file")"
+      if [[ "$login_code" == "200" ]]; then
+        pred_code="$(curl -sS -o "$tmp_body" -w '%{http_code}' --max-time 10 \
+          -H "@${hdr_file}" "${api_base}/api/predictions?limit=1" || echo "000")"
+        if [[ "$pred_code" == "200" ]]; then
+          pred_total="$(jq -r '.total // "?"' "$tmp_body" 2>/dev/null || echo "?")"
+          printf '  %-24s HTTP %s (total=%s)\n' "/api/predictions" "$pred_code" "$pred_total" >&3
+        else
+          printf '  %-24s HTTP %s\n' "/api/predictions" "$pred_code" >&3
+          overall="DEGRADED"
+        fi
+      else
+        printf '  %-24s LOGIN_FAILED (HTTP %s)\n' "/api/predictions" "$login_code" >&3
+        overall="DEGRADED"
+      fi
+    else
+      printf '  %-24s SKIP (accounts file not readable)\n' "/api/predictions" >&3
+    fi
+
+    if [[ -f "$llm_fail_override" ]]; then
+      printf 'LLM fault override: ACTIVE (%s)\n' "$llm_fail_override" >&3
+    fi
+    printf 'Overall: %s\n' "$overall" >&3
     ;;
 esac

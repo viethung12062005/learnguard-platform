@@ -1,5 +1,7 @@
 # Trình diễn LearnGuard trong 18 phút
 
+> **Cần kịch bản quay video 8 phút của hệ thống chạy thật?** Xem [VIDEO-RUNBOOK.md](VIDEO-RUNBOOK.md) (kèm ma trận kiểm chứng [COVERAGE.md](COVERAGE.md)). Tài liệu bên dưới là phiên bản trình diễn dài 18 phút chuyên sâu về hạ tầng, Kafka và Airflow.
+
 ## Chuẩn bị trước giờ
 
 - Mở sẵn PR có CI xanh, run của workflow Release/CD, một bản tóm tắt Infrastructure `plan`, và ứng dụng tại `https://<host>/`. Kiểm tra `/healthz` trả HTTP 200.
