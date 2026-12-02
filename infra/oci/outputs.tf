@@ -17,6 +17,11 @@ output "instance_id" {
   value       = try(oci_core_instance.vm[0].id, null)
 }
 
+output "bastion_id" {
+  description = "OCI Bastion OCID for operator sessions"
+  value       = oci_bastion_bastion.bastion.id
+}
+
 output "security_list_id" {
   description = "Security list OCID (informational; CI no longer edits it)"
   value       = oci_core_security_list.sl.id
