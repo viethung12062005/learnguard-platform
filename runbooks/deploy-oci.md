@@ -93,3 +93,49 @@ sudo -u lgops cat /opt/learnguard/deploy/digitalocean/.app-accounts
 ```
 
 To rotate a password, set the new value with `scripts/oci/set-secret.sh SEED_ADMIN_PASSWORD` (same for advisor), set `SEED_FORCE=true`, run `docker compose --profile ops run --rm seed-users`, set `SEED_FORCE=false`, and update the matching line in `.app-accounts`. The deploy fails if `seed-users` fails, so merge the backend pin that contains `learnguard_backend.seed_users` before this change reaches a release.
+
+## Automatic CI/CD from upstream pushes
+
+Upstream repositories (`ntk223/BE-MLOPS`, `ntk223/FE-MLOPS`, `ntk223/Data-ML-MLOPS`) do not grant admin access for webhooks or dispatch secrets, so `learnguard-platform` polls upstream on a 15-minute schedule via `.github/workflows/bump-sources.yml` and `scripts/ci/bump_sources.py`.
+
+### End-to-end flow
+
+1. **Push to BE/FE** — a commit lands on the default branch of `BE-MLOPS` or `FE-MLOPS`.
+2. **Upstream CI** — upstream GitHub Actions check-runs must all complete with `success`, `skipped`, or `neutral` (at least one check run required). Pending runs are retried on the next poll; failed runs are skipped and reported.
+3. **Poll (<=15 min)** — `.github/workflows/bump-sources.yml` runs every 15 minutes (or on `workflow_dispatch` / `repository_dispatch` `upstream-updated`) and updates `deploy/releases/sources.yaml` for unfrozen components whose upstream HEAD moved.
+4. **Bump PR** — changes are force-pushed to the single rolling branch `release/bump-sources-auto`, creating or updating the PR titled `chore(release): bump upstream sources (auto)`.
+5. **Platform CI** — PR workflows (including ARM64 image build and Trivy scan in `release-oci.yml`) run on the bump PR. If no checks appear within 5 minutes, auto-merge is skipped. If any check fails, the PR stays open with a comment listing the failing checks.
+6. **Auto-merge & release trigger** — when all PR checks pass (and `AUTO_MERGE_BUMPS` is not `false`), the workflow squash-merges the PR, deletes the rolling branch, and dispatches `release-oci.yml --ref main -f deploy=true` (required because merges made with `GITHUB_TOKEN` do not trigger `push` workflows).
+7. **Release build, scan & ARM64 check** — `release-oci.yml` builds and scans `linux/arm64` images, pushes immutable digests to GHCR, and queues the `deploy` job.
+8. **Manual `production` approval** — deploying to OCI requires human approval of the GitHub `production` environment. **This remains the only manual gate.**
+9. **Deploy, smoke & rollback** — after approval, the OCI Run Command deploys the new digests and runs smoke tests; failed migrations, health checks, or smoke checks trigger automatic rollback via `deploy-do.sh` / `rollback-do.sh`.
+
+### Repository variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `AUTO_MERGE_BUMPS` | unset (`true`) | Set to `false` to keep opening/updating the bump PR without auto-merging or dispatching `release-oci.yml`. |
+| `FROZEN_COMPONENTS` | `ml` | Comma-separated list of component keys in `deploy/releases/sources.yaml` excluded from automatic bumps (`ml` is frozen at `72c96cd` while OPS-12 is open). Use `none` to unfreeze all components. |
+
+### Unfreezing `ml`
+
+Once upstream `Data-ML-MLOPS` passes `test_drift_and_retraining` (OPS-12 resolved), unfreeze `ml` by setting `FROZEN_COMPONENTS` to `none`:
+
+```bash
+gh variable set FROZEN_COMPONENTS --body none --repo "$GH_REPO"
+```
+
+### Stopping the automation
+
+- **Pause auto-merge only (keep bump PRs for manual review):**
+  ```bash
+  gh variable set AUTO_MERGE_BUMPS --body false --repo "$GH_REPO"
+  ```
+- **Freeze all components (no bump PRs opened):**
+  ```bash
+  gh variable set FROZEN_COMPONENTS --body api,ml,fe --repo "$GH_REPO"
+  ```
+- **Disable the scheduled workflow completely:**
+  ```bash
+  gh workflow disable bump-sources.yml --repo "$GH_REPO"
+  ```
