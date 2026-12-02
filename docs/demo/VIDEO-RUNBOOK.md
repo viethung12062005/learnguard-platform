@@ -14,6 +14,7 @@ Tài liệu liên quan: [COVERAGE.md](COVERAGE.md) (ma trận kiểm chứng), [
 - [ ] **Lấy mật khẩu trước ở cửa sổ ẩn (KHÔNG mở trên màn hình quay):**
   - Tài khoản ứng dụng (`advisor@learnguard.vn`, `admin@learnguard.vn`): đọc từ `/opt/learnguard/deploy/digitalocean/.app-accounts` (quyền `0600`) **trước khi bắt đầu quay**.
   - Mật khẩu Basic Auth MLOps (`/grafana/`, `/mlflow/`, `/airflow/`, `/kafka/`): đọc từ `/opt/learnguard/deploy/digitalocean/.mlops-credentials` (quyền `0600`) **trước khi quay**.
+- [ ] **Quyết định về khóa LLM cho Bước 2.2 (làm trước khi quay, ngoài màn hình):** nếu `LLM_API_KEY` còn trống, nút tạo brief chỉ trả `unavailable` (không có nội dung tóm tắt), nên luồng bình thường sẽ kém thuyết phục. Muốn brief có nội dung thật, đặt khóa nhà cung cấp qua kênh an toàn trên VM bằng `scripts/oci/set-secret.sh LLM_API_KEY` (xem [runbook OCI](../../runbooks/deploy-oci.md), mục 4 phần One-time setup), rồi tạo lại container `api`. Khi đó Bước 3.2 (`llm-fail on|off`) vẫn cho thấy `fallback_review` và `off` khôi phục đúng khóa thật.
 - [ ] **Chạy trước lệnh chuẩn bị sinh viên mẫu và kiểm tra sức khỏe:**
   ```bash
   /opt/learnguard/repo/scripts/oci/demo.sh health
@@ -127,14 +128,16 @@ Tài liệu liên quan: [COVERAGE.md](COVERAGE.md) (ma trận kiểm chứng), [
      ```bash
      scripts/oci/demo.sh fault api
      ```
-  2. Chạy lệnh gây lỗi thật:
+  2. **Luồng chính, mô phỏng sự cố thật (tự lành):** làm tiến trình API chết đột ngột (`docker kill`), hệ thống tự khởi động lại nhờ `restart: unless-stopped`:
+     ```bash
+     scripts/oci/demo.sh fault api --crash --yes
+     scripts/oci/demo.sh health      # chạy lại sau 2-3 giây: DEGRADED rồi tự về HEALTHY, không cần can thiệp
+     ```
+  3. Chuyển sang Tab 1 và tải lại trang (`F5`) ngay sau khi gây lỗi để thấy lỗi thoáng qua từ Nginx/UI (HTTP 502 / `ErrorState`), tải lại lần nữa khi `health` đã `HEALTHY` để thấy ứng dụng trở lại.
+  4. **Phương án thứ hai, dừng có chủ đích (cần phục hồi thủ công):** chỉ dùng khi cần cho thấy trạng thái lỗi kéo dài lâu hơn:
      ```bash
      scripts/oci/demo.sh fault api --yes
-     scripts/oci/demo.sh health
-     ```
-  3. Chuyển sang Tab 1 và tải lại trang (`F5`) để thấy trạng thái lỗi từ Nginx/UI (HTTP 502 / `ErrorState`).
-  4. Chạy lệnh phục hồi và xác minh:
-     ```bash
+     scripts/oci/demo.sh health      # lg-api exited, /api/health 502, DEGRADED
      scripts/oci/demo.sh recover
      scripts/oci/demo.sh health
      ```

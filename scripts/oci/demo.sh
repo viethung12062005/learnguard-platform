@@ -10,7 +10,8 @@ Usage: demo.sh <command> [args]
   scenario <name> [--week N] [--magnitude X] [--run-id ID]
   journey-prep
   llm-fail on|off
-  fault api|db|frontend --yes
+  fault api|db|frontend [--crash] --yes
+        (default: docker stop, needs 'recover'; --crash: docker kill, the container restarts by itself)
   recover
   health
 EOF
@@ -26,6 +27,7 @@ run_id=""
 llm_fail_mode=""
 fault_target=""
 fault_yes=false
+fault_crash=false
 
 case "$action" in
   -h|--help) usage; exit 0 ;;
@@ -71,16 +73,21 @@ case "$action" in
     esac
     ;;
   fault)
-    [[ $# -ge 2 && $# -le 3 ]] || fail "$(usage)"
+    [[ $# -ge 2 && $# -le 4 ]] || fail "$(usage)"
     fault_target="$2"
     case "$fault_target" in
       api|db|frontend) ;;
       *) fail "Unknown fault target '${fault_target}'. Use api, db, or frontend." ;;
     esac
-    if [[ $# == 3 ]]; then
-      [[ "$3" == "--yes" ]] || fail "Unknown option '$3'. $(usage)"
-      fault_yes=true
-    fi
+    shift 2
+    while (( $# )); do
+      case "$1" in
+        --yes) fault_yes=true ;;
+        --crash) fault_crash=true ;;
+        *) fail "Unknown option '$1'. $(usage)" ;;
+      esac
+      shift
+    done
     ;;
   *) fail "$(usage)" ;;
 esac
@@ -445,15 +452,26 @@ YAML
     esac
     if [[ "$fault_yes" != true ]]; then
       printf '[demo] REFUSED: fault %s requires --yes.\n' "$fault_target" >&3
-      printf '[demo] Would run: docker stop %s (data and volumes are NOT removed).\n' "$container" >&3
-      echo "[demo] Note: docker stop disables restart: unless-stopped until you run 'scripts/oci/demo.sh recover'." >&3
-      printf '[demo] Re-run with: scripts/oci/demo.sh fault %s --yes\n' "$fault_target" >&3
+      if [[ "$fault_crash" == true ]]; then
+        printf '[demo] Would run: docker kill %s (a crash: restart: unless-stopped restarts it by itself; data and volumes are NOT removed).\n' "$container" >&3
+        printf '[demo] Re-run with: scripts/oci/demo.sh fault %s --crash --yes\n' "$fault_target" >&3
+      else
+        printf '[demo] Would run: docker stop %s (data and volumes are NOT removed).\n' "$container" >&3
+        echo "[demo] Note: docker stop disables restart: unless-stopped until you run 'scripts/oci/demo.sh recover'." >&3
+        printf '[demo] Re-run with: scripts/oci/demo.sh fault %s --yes\n' "$fault_target" >&3
+      fi
       exit 1
     fi
-    printf '[demo] Injecting controlled fault: stopping %s (volumes/data preserved)...\n' "$container" >&3
-    docker stop "$container"
-    printf '[demo] Stopped %s. Inspect impact with: scripts/oci/demo.sh health\n' "$container" >&3
-    echo "[demo] Note: restart: unless-stopped will NOT auto-restart a stopped container; restore with: scripts/oci/demo.sh recover" >&3
+    if [[ "$fault_crash" == true ]]; then
+      printf '[demo] Injecting a crash: killing %s (volumes/data preserved)...\n' "$container" >&3
+      docker kill "$container"
+      printf '[demo] Killed %s. Docker should restart it by itself (restart: unless-stopped); watch with: scripts/oci/demo.sh health\n' "$container" >&3
+    else
+      printf '[demo] Injecting controlled fault: stopping %s (volumes/data preserved)...\n' "$container" >&3
+      docker stop "$container"
+      printf '[demo] Stopped %s. Inspect impact with: scripts/oci/demo.sh health\n' "$container" >&3
+      echo "[demo] Note: restart: unless-stopped will NOT auto-restart a stopped container; restore with: scripts/oci/demo.sh recover" >&3
+    fi
     ;;
   recover)
     health_timeout="${LG_HEALTH_TIMEOUT:-60}"

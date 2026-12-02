@@ -284,6 +284,22 @@ class DemoShStubTests(unittest.TestCase):
             self.assertNotIn("rm", logged)
             self.assertNotIn("volume", logged)
 
+    def test_fault_crash_kills_only_the_named_container_and_needs_yes(self) -> None:
+        refused = self._run_demo("fault", "api", "--crash")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("REFUSED", refused.stdout)
+        self.assertIn("docker kill lg-api", refused.stdout)
+        self.assertEqual(self.docker_log.read_text(encoding="utf-8").strip(), "")
+
+        for args in (("--crash", "--yes"), ("--yes", "--crash")):
+            self.docker_log.write_text("", encoding="utf-8")
+            res = self._run_demo("fault", "api", *args)
+            self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+            logged = self.docker_log.read_text(encoding="utf-8").strip()
+            self.assertEqual(logged, "docker kill lg-api")
+            self.assertIn("restart", res.stdout)
+            self.assertNotIn("will NOT auto-restart", res.stdout)
+
     def test_recover_starts_stopped_containers_in_order(self) -> None:
         self._set_container("lg-postgres", status="exited", running="false", health="unhealthy")
         self._set_container("lg-api", status="exited", running="false", health="unhealthy")

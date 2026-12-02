@@ -60,6 +60,7 @@ Verified in `deploy/digitalocean/docker-compose.prod.yml`:
 | Failure Mode | Automatic Behavior | Needs `demo.sh recover`? |
 | --- | --- | --- |
 | Unexpected process crash or OOM inside `lg-api`, `lg-frontend`, or `lg-postgres` | Docker restarts the container automatically (`restart: unless-stopped`); Docker healthchecks (`GET /health`, `GET /healthz`, `pg_isready`) transition `starting` -> `healthy`. | No (automatic). |
+| Simulated crash via `demo.sh fault api\|db\|frontend --crash --yes` (`docker kill`, added in review) | Same as an unexpected crash: Docker restarts the container by itself and the healthcheck returns to `healthy` (this is the self-healing demo of the video). | No (automatic). |
 | Controlled outage via `demo.sh fault api\|db\|frontend --yes` (`docker stop`) | Docker records an intentional stop, so `restart: unless-stopped` does **not** restart the container. Data volumes (`lg_pg_data`) are never removed or modified. | **Yes.** Run `demo.sh recover` to start stopped core containers in dependency order (`lg-postgres` -> `lg-api` -> `lg-frontend`) and wait for `healthy`. |
 
 ### 3.2 Outage Detection (Prometheus vs Immediate Checks)
