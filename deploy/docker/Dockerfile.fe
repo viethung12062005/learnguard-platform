@@ -31,8 +31,11 @@ LABEL org.opencontainers.image.title="learnguard-fe" \
       org.opencontainers.image.description="LearnGuard Advisor Dashboard SPA & Nginx Reverse Proxy" \
       org.opencontainers.image.source="https://github.com/ntk223/FE-MLOPS"
 
-# Apply latest Alpine security patches and remove default static placeholder
-RUN apk update && apk upgrade --no-cache && rm -rf /var/cache/apk/* /usr/share/nginx/html/*
+# Apply latest Alpine security patches and remove default static placeholder.
+# CI passes OS_PATCH_DATE (changes daily) so the layer cache cannot keep serving an old
+# `apk upgrade` result: a cached layer once froze libcrypto3 3.5.9 after 3.5.10 was released.
+ARG OS_PATCH_DATE=unset
+RUN echo "os patch date: ${OS_PATCH_DATE}" && apk update && apk upgrade --no-cache && rm -rf /var/cache/apk/* /usr/share/nginx/html/*
 COPY --from=builder /build/dist /usr/share/nginx/html
 
 # Provide a default single-container fallback config if /etc/nginx/conf.d/default.conf is not bind-mounted
