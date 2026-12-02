@@ -6,7 +6,7 @@
 schema: release-manifest.v2
 environment: prod
 target_platform: oci-a1-compose
-updated_at: "2026-12-02T04:27:22Z"
+updated_at: "2026-12-02T06:08:37Z"
 updated_by: "github-actions[bot]"
 
 components:
@@ -15,7 +15,7 @@ components:
     source_repo: "ntk223/BE-MLOPS"
     source_commit: "a2bae92603aea5796de03267f32cc55589dfd9d0"
   ml_batch:
-    image: "ghcr.io/viethung12062005/learnguard-ml@sha256:fd5eec4aa72de545167a125c3bc8e61a1d22b8dc5a29a487538346cb3c057e27"
+    image: "ghcr.io/viethung12062005/learnguard-ml@sha256:0e4ed810ab86cf0e6b2c9bd2868d6bc73ecbfe9cb0db9a14b93e302c71e74b28"
     source_repo: "ntk223/Data-ML-MLOPS"
     source_commit: "72c96cdfde4bbf084cc68ede500aa4f0c4e3decf"
   frontend:
