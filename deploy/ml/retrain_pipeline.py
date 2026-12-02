@@ -47,11 +47,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sys
 import tempfile
+import time
 import uuid
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -69,14 +72,16 @@ _PLATFORM_ROOT = _THIS_DIR.parent.parent
 if str(_PLATFORM_ROOT) not in sys.path:
     sys.path.insert(0, str(_PLATFORM_ROOT))
 
-from learnguard.data.features import KEYS, build_feature_snapshot
+from learnguard.data.features import KEYS, SPLIT_RULES, build_feature_snapshot
 from learnguard.data.ingestion import ingest_oulad
 from learnguard.data.leakage import LeakageAuditor
 from learnguard.data.loading import SPLITS, load_snapshot_partitions
 from learnguard.data.quality import validate_snapshot
+from learnguard.evaluation.data_gate import THRESHOLDS as DATA_GATE_THRESHOLDS
 from learnguard.evaluation.data_gate import run_data_gate
 from learnguard.evaluation.ml_gate import (
     ALERT_BUDGET_FRACTION,
+    DECISION_THRESHOLD,
     run_ml_gate,
 )
 from learnguard.evaluation.ml_gate import (
@@ -148,8 +153,10 @@ from deploy.ml.drift_monitor import (
     DECISION_QUALITY_FAILURE,
     DriftMonitor,
     DriftReport,
+    DriftThresholds,
     publish_drift_report,
 )
+from deploy.ml.mlflow_tracking import publish_tracking, write_run_history
 
 ACTIVE_RELEASE_FILENAME = "active_release.json"
 
@@ -178,6 +185,29 @@ class PipelineExecutionReport:
     database_rows: int | None = None
     gate_summaries: dict[str, dict[str, int]] = field(default_factory=dict)
     details: str = ""
+
+
+@dataclass
+class _RunArtifacts:
+    """Artifacts produced by this execution, including when a later step fails."""
+
+    snapshot_version: str | None = None
+    drift_report: DriftReport | None = None
+    drift_dir: Path | None = None
+    evaluation_dir: Path | None = None
+    model_dir: Path | None = None
+    challenger_version: str | None = None
+    promoted: bool = False
+
+
+_RUN_OUTCOMES = {
+    "DETECT_ONLY_COMPLETED": "detect_only",
+    "SCORED_WITH_CHAMPION": "skipped",
+    "ROLLED_BACK_RELEASE": "skipped",
+    "REJECT_CHALLENGER_KEEP_CHAMPION": "rejected",
+    "BOOTSTRAPPED_CHAMPION": "retrained",
+    "PROMOTE_CHALLENGER": "retrained",
+}
 
 
 def _log(msg: str) -> None:
@@ -858,20 +888,118 @@ def run_continual_pipeline(
 ) -> tuple[int, PipelineExecutionReport]:
     """Execute the end-to-end M1->M2->M3->Drift->(M4->Gates->Release)->M5 continual learning workflow."""
     normalized_mode = "force-retrain" if mode == "force_retrain" else mode
-    if normalized_mode == "rollback":
-        return rollback_active_release(
-            artifacts_dir,
-            target_release_id=target_release_id,
-            run_id=run_id,
-            pg_dsn=pg_dsn,
-        )
-
-    data_dir = Path(data_dir)
+    started_at = datetime.now(UTC)
+    started = time.monotonic()
+    emitted = _RunArtifacts()
+    exit_code, report = 1, None
     artifacts = Path(artifacts_dir)
+    try:
+        if normalized_mode == "rollback":
+            exit_code, report = rollback_active_release(
+                artifacts, target_release_id=target_release_id, run_id=run_id, pg_dsn=pg_dsn,
+            )
+        else:
+            run_id = run_id or started_at.strftime("run-%Y%m%dT%H%M%SZ")
+            exit_code, report = _run_continual_pipeline(
+                data_dir, artifacts, normalized_mode, baseline_snapshot_path, run_id,
+                min_roc_auc, cutoff_day, pg_dsn, emitted,
+            )
+        return exit_code, report
+    finally:
+        record = None
+        try:
+            outcome = _RUN_OUTCOMES.get(report.outcome, "failed") if report else "failed"
+            drift = emitted.drift_report
+            max_psi = drift.max_psi if drift else None
+            record = {
+                "run_id": report.run_id if report else run_id,
+                "mode": normalized_mode,
+                "started_at": started_at.isoformat(timespec="microseconds"),
+                "finished_at": datetime.now(UTC).isoformat(timespec="microseconds"),
+                "status": "ok" if exit_code == 0 else "failed",
+                "outcome": outcome,
+                "duration_s": round(time.monotonic() - started, 3),
+                "drift_status": drift.decision if drift else (report.drift_decision if report else None),
+                "max_psi": max_psi if max_psi is not None and math.isfinite(max_psi) else None,
+                "champion_version": None,
+                "challenger_version": emitted.challenger_version,
+                "mlflow_run_id": None,
+            }
+            pointer = load_active_release_pointer(artifacts) or {}
+            current_release = pointer.get("current_release")
+            if isinstance(current_release, dict):
+                record["champion_version"] = current_release.get("model_version")
+            if os.environ.get("MLFLOW_TRACKING_URI"):
+                record["mlflow_run_id"] = _publish_run_tracking(
+                    artifacts, record, report, emitted, min_roc_auc, cutoff_day,
+                )
+        except Exception as exc:  # noqa: BLE001 — preserve the pipeline result.
+            with suppress(Exception):
+                _log(f"WARNING: Run tracking could not be prepared ({type(exc).__name__})")
+        try:
+            if record is not None:
+                write_run_history(artifacts, record)
+        except Exception as exc:  # noqa: BLE001 — preserve the original exit code or exception.
+            with suppress(Exception):
+                _log(f"WARNING: Run history could not be written ({type(exc).__name__})")
+
+
+def _publish_run_tracking(
+    artifacts: Path,
+    record: dict[str, Any],
+    report: PipelineExecutionReport | None,
+    emitted: _RunArtifacts,
+    min_roc_auc: float,
+    cutoff_day: int,
+) -> str | None:
+    paths = [get_active_release_pointer_path(artifacts)]
+    if emitted.drift_dir is not None:
+        paths.append(emitted.drift_dir / "drift_report.json")
+    if emitted.evaluation_dir is not None:
+        paths.extend(emitted.evaluation_dir / f"eval_{gate}.json" for gate in ("data", "ml", "behavioral"))
+    rejected = record["outcome"] == "rejected"
+    return publish_tracking({
+        "record": record,
+        "params": {
+            "cutoff_day": cutoff_day,
+            "snapshot_version": report.snapshot_version if report else emitted.snapshot_version,
+            "split_definition": json.dumps(SPLIT_RULES, sort_keys=True),
+            "thresholds": json.dumps({
+                "data_gate": asdict(DATA_GATE_THRESHOLDS),
+                "drift": asdict(DriftThresholds()),
+                "ml_gate": {**asdict(ML_GATE_THRESHOLDS), "min_roc_auc": min_roc_auc},
+                "alert_budget_fraction": ALERT_BUDGET_FRACTION,
+                "validation_decision_threshold": DECISION_THRESHOLD,
+                "production_threshold": report.production_threshold if report else None,
+            }, sort_keys=True),
+        },
+        "tags": {
+            key: os.environ[env]
+            for key, env in (("git_sha", "LG_GIT_SHA"), ("image_digest", "LG_ML_IMAGE"))
+            if os.environ.get(env)
+        },
+        "artifact_paths": [str(path) for path in paths if path.is_file()],
+        "model_dir": str(emitted.model_dir) if emitted.model_dir is not None else None,
+        "registry_alias": "champion" if emitted.promoted else "challenger" if rejected else None,
+        "rejection_reason": report.details if rejected and report else None,
+        "scored_rows": report.scored_rows if report else 0,
+    })
+
+
+def _run_continual_pipeline(
+    data_dir: Path | str,
+    artifacts: Path,
+    normalized_mode: str,
+    baseline_snapshot_path: Path | str | None,
+    run_id: str,
+    min_roc_auc: float,
+    cutoff_day: int,
+    pg_dsn: str | None,
+    emitted: _RunArtifacts,
+) -> tuple[int, PipelineExecutionReport]:
+    data_dir = Path(data_dir)
     artifacts.mkdir(parents=True, exist_ok=True)
-    run_id = _validate_run_id(
-        run_id or datetime.now(UTC).strftime("run-%Y%m%dT%H%M%SZ")
-    )
+    run_id = _validate_run_id(run_id)
 
     ingestion_dir = artifacts / "ingestion_runs" / run_id
     snapshot_dir = artifacts / "snapshots" / run_id
@@ -896,6 +1024,7 @@ def run_continual_pipeline(
 
     # Step 2: M2 Point-in-Time Feature Snapshot
     snap = build_feature_snapshot(ingestion_dir, snapshot_path, cutoff_day=cutoff_day)
+    emitted.snapshot_version = snap.snapshot_version
 
     # Step 3: M3 Temporal Leakage Audit + Structural Snapshot Quality Check
     audit = LeakageAuditor().audit_snapshot(
@@ -943,7 +1072,9 @@ def run_continual_pipeline(
         drift_report = drift_monitor.evaluate(
             snap.snapshot_path, resolved_baseline, run_id=run_id
         )
+        emitted.drift_report = drift_report
         drift_report_dir = publish_drift_report(artifacts, drift_report)
+        emitted.drift_dir = drift_report_dir
         _log(
             f"DriftMonitor decision={drift_report.decision} "
             f"action={drift_report.recommended_action} max_psi={drift_report.max_psi:.4f}"
@@ -1066,6 +1197,8 @@ def run_continual_pipeline(
     train_res = train_logistic_baseline(
         snap.snapshot_path, pre_res.artifact_dir, artifacts, run_id=run_id
     )
+    emitted.model_dir = train_res.artifact_dir
+    emitted.challenger_version = train_res.model_semantic_version
 
     # Step 6: 3-Layer Evaluation Gates (DataGate + MLGate + BehavioralGate)
     # Pass the actual `resolved_baseline` to `run_data_gate` so `eval_data.json`
@@ -1144,6 +1277,7 @@ def run_continual_pipeline(
     eval_dir = publish_all_evaluation_scorecards(
         artifacts, run_id, [data_card, ml_card, behavioral_card]
     )
+    emitted.evaluation_dir = eval_dir
     gate_summaries = {
         "data": data_card.summary(),
         "ml": ml_card.summary(),
@@ -1201,6 +1335,7 @@ def run_continual_pipeline(
         release_id=release_id,
     )
     update_active_release_pointer(artifacts, release_entry)
+    emitted.promoted = True
     updated_pointer = load_active_release_pointer(artifacts) or {}
 
     # Update canonical feature_snapshot_m2 copy for downstream consumers

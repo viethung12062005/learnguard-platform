@@ -35,13 +35,20 @@ for f in "${OULAD_FILES[@]}"; do
 done
 [[ -f "${COMPOSE_DIR}/.env" ]] || fail ".env missing: deploy the app first"
 
-# Use the committed compose/scripts of the repo checkout (CD may be behind main).
-if [[ -d "${LG_BASE}/repo/.git" ]]; then
-  rsync -a --exclude '.env' --exclude 'last_good_release.env' "${LG_BASE}/repo/deploy/" "${LG_BASE}/deploy/"
-fi
-
+# Runs exactly what the last deploy synced (compose, deploy/ml scripts) so the code matches the pinned image digests.
 cd "${COMPOSE_DIR}"
 COMPOSE=(docker compose --env-file .env -f docker-compose.prod.yml)
+if awk -v k=ENABLE_MLOPS '
+  index($0, k "=") == 1 {
+    value = substr($0, length(k) + 2)
+    sub(/[[:space:]]+$/, "", value)
+    enabled = (value == "true" || value == "\"true\"" || value == "\047true\047")
+    exit
+  }
+  END { exit !enabled }
+' .env; then
+  COMPOSE+=(-f docker-compose.mlops.yml --profile mlops)
+fi
 log "starting postgres dependency + ml-worker mode=${MODE} (log: ${LOG})"
 "${COMPOSE[@]}" up -d postgres >>"${LOG}" 2>&1
 START="$(date +%s)"
@@ -53,5 +60,5 @@ ELAPSED=$(( $(date +%s) - START ))
 [[ "${RC}" -eq 0 ]] || { tail -n 15 "${LOG}" >&2; fail "ml-worker exit code ${RC} after ${ELAPSED}s"; }
 
 PRED="$(docker exec lg-postgres sh -c 'psql -U "${POSTGRES_USER:-lgadmin}" -d "${POSTGRES_DB:-learnguard}" -tAc "select count(*) from ml_predictions"' 2>/dev/null | tr -d '[:space:]' || true)"
-REL="$(cat "${DATA_DIR}/artifacts/model-releases/active_release.json" 2>/dev/null | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("release_id") or d.get("model_version") or "?")' 2>/dev/null || echo "n/a")"
+REL="$(python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("release_id") or d.get("model_version") or "?")' < "${DATA_DIR}/artifacts/model-releases/active_release.json" 2>/dev/null || echo "n/a")"
 echo "[run-ml] OK mode=${MODE} elapsed=${ELAPSED}s predictions=${PRED:-n/a} active_release=${REL} log=${LOG}"

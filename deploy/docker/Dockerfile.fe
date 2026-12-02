@@ -12,9 +12,11 @@ WORKDIR /build
 
 ARG VITE_BACKEND_API_URL=/api
 ARG VITE_USE_MOCK=false
+ARG VITE_USE_MOCK_AUTH=false
 
 ENV VITE_BACKEND_API_URL=${VITE_BACKEND_API_URL} \
-    VITE_USE_MOCK=${VITE_USE_MOCK}
+    VITE_USE_MOCK=${VITE_USE_MOCK} \
+    VITE_USE_MOCK_AUTH=${VITE_USE_MOCK_AUTH}
 
 COPY package.json package-lock.json tsconfig.json index.html ./
 RUN npm ci --no-audit --no-fund

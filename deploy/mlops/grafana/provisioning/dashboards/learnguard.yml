@@ -1,0 +1,10 @@
+apiVersion: 1
+providers:
+  - name: LearnGuard
+    folder: LearnGuard
+    folderUid: learnguard
+    type: file
+    editable: false
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

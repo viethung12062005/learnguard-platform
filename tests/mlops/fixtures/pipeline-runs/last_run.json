@@ -1,0 +1,14 @@
+{
+  "run_id": "weekly-20261127T040000Z",
+  "mode": "auto",
+  "started_at": "2026-11-27T04:00:00+00:00",
+  "finished_at": "2026-11-27T04:02:05+00:00",
+  "status": "failed",
+  "outcome": "rejected",
+  "duration_s": 125,
+  "drift_status": "DRIFT_RETRAIN_RECOMMENDED",
+  "max_psi": 0.243,
+  "champion_version": "logistic-m3-v1",
+  "challenger_version": "logistic-m3-v2",
+  "mlflow_run_id": "68c98147a2b849e19745dfcfdec44294"
+}

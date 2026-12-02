@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "manifest",
+  "type": "object",
+  "required": [
+    "sim_run_id",
+    "scenario",
+    "weeks",
+    "counts",
+    "schema_version",
+    "started_at",
+    "finished_at",
+    "status"
+  ],
+  "properties": {
+    "sim_run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "scenario": {
+      "type": "string",
+      "enum": [
+        "baseline_no_drift",
+        "gradual_covariate_drift",
+        "new_semester_cohort",
+        "corrupted_feed_quarantine",
+        "rejected_challenger_guard"
+      ]
+    },
+    "weeks": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 38
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "events",
+        "registrations",
+        "invalid",
+        "dlq"
+      ],
+      "properties": {
+        "events": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "registrations": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "invalid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dlq": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "finished_at": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "status": {
+      "enum": [
+        "running",
+        "complete",
+        "quarantined"
+      ]
+    }
+  },
+  "additionalProperties": true
+}

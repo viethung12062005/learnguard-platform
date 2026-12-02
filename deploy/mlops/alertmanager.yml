@@ -1,0 +1,33 @@
+# Alertmanager. Notification channel = EMAIL (Gmail SMTP, STARTTLS 587).
+# Nothing personal lives in git: the compose entrypoint renders this file at container start from
+# SMTP_USERNAME / SMTP_PASSWORD / ALERT_EMAIL_TO (stored in the VM .env, set with scripts/oci/set-secret.sh).
+# While those are unset the stack still works: alerts stay visible in the Alertmanager API and in Grafana,
+# routed to the `null` receiver. Lines prefixed with "# LG_EMAIL " are activated by the entrypoint.
+# SMTP password = a Google "App password" (2-step verification required), never the account password.
+# Alertmanager v0.29 reads it from smtp_auth_password_file (never from the config text).
+# LG_EMAIL global:
+  # LG_EMAIL smtp_smarthost: 'smtp.gmail.com:587'
+  # LG_EMAIL smtp_from: '__SMTP_USER__'
+  # LG_EMAIL smtp_auth_username: '__SMTP_USER__'
+  # LG_EMAIL smtp_auth_password_file: /etc/alertmanager/secrets/smtp_password
+  # LG_EMAIL smtp_require_tls: true
+
+route:
+  receiver: 'null'
+  group_by: [alertname, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 12h
+  # LG_EMAIL routes:
+    # LG_EMAIL - receiver: email
+      # LG_EMAIL matchers:
+        # LG_EMAIL - alertname=~".+"
+
+receivers:
+  - name: 'null'
+  # LG_EMAIL - name: email
+    # LG_EMAIL email_configs:
+      # LG_EMAIL - to: '__ALERT_EMAIL_TO__'
+        # LG_EMAIL send_resolved: true
+        # LG_EMAIL headers:
+          # LG_EMAIL subject: '[LearnGuard] {{ .Status | toUpper }} {{ .CommonLabels.alertname }}'

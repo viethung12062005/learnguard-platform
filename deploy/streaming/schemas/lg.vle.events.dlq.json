@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lg.vle.events.dlq",
+  "type": "object",
+  "required": [
+    "sim_run_id",
+    "source_topic",
+    "source_offset",
+    "reason",
+    "payload",
+    "ts"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "sim_run_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "source_topic": {
+      "enum": [
+        "lg.vle.events",
+        "lg.registrations"
+      ]
+    },
+    "source_offset": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1
+    },
+    "payload": {
+      "type": "string"
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time"
+    }
+  }
+}

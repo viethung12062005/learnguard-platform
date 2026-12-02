@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "lg.registrations",
+  "type": "object",
+  "required": [
+    "sim_run_id",
+    "code_module",
+    "code_presentation",
+    "student_key",
+    "date_registration",
+    "date_unregistration"
+  ],
+  "properties": {
+    "sim_run_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "code_module": {
+      "type": "string",
+      "enum": [
+        "AAA",
+        "BBB",
+        "CCC",
+        "DDD",
+        "EEE",
+        "FFF",
+        "GGG"
+      ]
+    },
+    "code_presentation": {
+      "type": "string",
+      "enum": [
+        "2013B",
+        "2013J",
+        "2014B",
+        "2014J"
+      ]
+    },
+    "student_key": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{16}$"
+    },
+    "date_registration": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": -322,
+      "maximum": 167
+    },
+    "date_unregistration": {
+      "type": [
+        "number",
+        "null"
+      ],
+      "minimum": -365,
+      "maximum": 444
+    }
+  },
+  "additionalProperties": false
+}

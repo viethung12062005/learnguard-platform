@@ -167,6 +167,22 @@ if [[ "${ENABLE_TLS_ARG}" == "true" || "${ENABLE_TLS:-false}" == "true" ]]; then
   fi
 fi
 
+# The OCI wrapper applies HTTPS separately after the application's HTTP smoke test.
+MLOPS_SERVICES=(mlflow ml-exporter prometheus alertmanager grafana node-exporter cadvisor)
+MLOPS_ENABLED=false
+if awk -v k=ENABLE_MLOPS '
+  index($0, k "=") == 1 {
+    value = substr($0, length(k) + 2)
+    sub(/[[:space:]]+$/, "", value)
+    enabled = (value == "true" || value == "\"true\"" || value == "\047true\047")
+    exit
+  }
+  END { exit !enabled }
+' "${ENV_FILE}"; then
+  MLOPS_ENABLED=true
+  COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.mlops.yml" --profile mlops)
+fi
+
 # -----------------------------------------------------------------------------
 # 1. Record current release into last_good_release.env before modifying stack
 # -----------------------------------------------------------------------------
@@ -257,6 +273,9 @@ log "3/7 Pulling container images from registry..."
 if [[ "${DRY_RUN}" == "false" ]]; then
   "${COMPOSE_CMD[@]}" pull postgres api frontend
   "${COMPOSE_CMD[@]}" --profile batch pull ml-worker || true
+  if [[ "${MLOPS_ENABLED}" == "true" ]]; then
+    "${COMPOSE_CMD[@]}" pull "${MLOPS_SERVICES[@]}"
+  fi
 else
   log "[DRY-RUN] Would run: ${COMPOSE_CMD[*]} pull postgres api frontend (and --profile batch pull ml-worker)"
 fi
@@ -374,6 +393,14 @@ LG_ML_IMAGE=${TARGET_ML_IMAGE}
 EOF
   chmod 0600 "${LAST_GOOD_FILE}"
   log "Recorded the deployed images as the last known-good release."
+fi
+
+if [[ "${MLOPS_ENABLED}" == "true" ]]; then
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    log "[DRY-RUN] Would start MLOps services: ${MLOPS_SERVICES[*]}"
+  else
+    "${COMPOSE_CMD[@]}" up -d "${MLOPS_SERVICES[@]}"
+  fi
 fi
 
 log "SUCCESS: Production deployment verified and healthy."

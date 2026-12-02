@@ -1,0 +1,140 @@
+groups:
+  - name: learnguard-platform-recordings
+    rules:
+      - record: lg:data_disk_usage_percent
+        # Prefer a dedicated data filesystem. Fall back to the host root filesystem.
+        expr: |
+          100 * (
+            (1 - node_filesystem_avail_bytes{job="node-exporter",mountpoint="/opt/learnguard/data"} /
+                 node_filesystem_size_bytes{job="node-exporter",mountpoint="/opt/learnguard/data"})
+            or on(instance)
+            (1 - node_filesystem_avail_bytes{job="node-exporter",mountpoint="/"} /
+                 node_filesystem_size_bytes{job="node-exporter",mountpoint="/"})
+          )
+      - record: lg:container_up
+        # Expected long-running services get an explicit zero even before cAdvisor
+        # has seen them. Leave batch jobs and optional services out of this rule.
+        expr: |
+          (
+            max by (name) (
+              (time() - container_last_seen{job="cadvisor",name=~"lg-(frontend|api|postgres|mlflow|ml-exporter|prometheus|node-exporter|cadvisor|alertmanager|grafana)"}) < bool 90
+            )
+            or on(name) label_replace(vector(0), "name", "lg-frontend", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-api", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-postgres", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-mlflow", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-ml-exporter", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-prometheus", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-node-exporter", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-cadvisor", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-alertmanager", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-grafana", "__name__", ".*")
+          ) and on() (up{job="cadvisor"} == 1)
+          or on(name) label_replace(up{job="cadvisor"} == 0, "name", "lg-cadvisor", "__name__", ".*")
+
+  - name: learnguard-mlops-alerts
+    rules:
+      - alert: LGDriftHigh
+        expr: lg_drift_max_psi > 0.20
+        for: 5m
+        labels:
+          severity: critical
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "PSI tối đa vượt 0,20 trong 5 phút."
+          description: "Mở ML Health, kiểm tra các đặc trưng có PSI cao nhất và đối chiếu snapshot hiện tại với baseline."
+      - alert: LGDriftHigh
+        expr: (lg_drift_max_psi > 0.10) and (lg_drift_max_psi <= 0.20)
+        for: 5m
+        labels:
+          severity: warning
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "PSI tối đa vượt ngưỡng cảnh báo 0,10."
+          description: "Mở ML Health, xác định đặc trưng dịch chuyển và kiểm tra nguồn dữ liệu hoặc thay đổi lịch học."
+      - alert: LGPipelineFailed
+        expr: |
+          (lg_pipeline_last_run_success == 0)
+          unless on(instance, job) (lg_pipeline_last_outcome{outcome="rejected"} == 1)
+        for: 1m
+        labels:
+          severity: critical
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "Lần chạy pipeline gần nhất thất bại."
+          description: "Xem log ml-worker và last_run.json để xác định bước lỗi trước khi chạy lại."
+      - alert: LGPipelineStale
+        expr: time() - lg_pipeline_last_run_timestamp_seconds > 9 * 24 * 60 * 60
+        for: 1m
+        labels:
+          severity: warning
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "Pipeline đã hơn 9 ngày chưa hoàn thành lần chạy mới."
+          description: "Kiểm tra lịch chạy trên OCI và thời điểm ghi last_run.json trong volume artifacts."
+      - alert: LGPipelineStale
+        expr: |
+          (up{job="ml-exporter"} == 1)
+          unless on(instance, job) lg_pipeline_last_run_timestamp_seconds
+        for: 9d
+        labels:
+          severity: warning
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "Exporter đã 9 ngày chưa thấy lần chạy pipeline nào."
+          description: "Kiểm tra lịch chạy trên OCI và xác nhận ml-worker ghi last_run.json vào volume dùng chung."
+      - alert: LGChallengerRejected
+        expr: lg_pipeline_last_outcome{outcome="rejected"} == 1
+        for: 1m
+        labels:
+          severity: warning
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "Challenger gần nhất không vượt qua evaluation gate."
+          description: "Mở các scorecard của lần chạy gần nhất để xác định gate thất bại. Kiểm tra active_release.json để xác nhận champion vẫn phục vụ."
+      - alert: LGExporterDown
+        expr: up{job="ml-exporter"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "Prometheus không thu thập được metrics từ ml-exporter."
+          description: "Kiểm tra trạng thái lg-ml-exporter và kết nối tới cổng 9108 trong mạng nội bộ."
+      - alert: LGMLflowDown
+        expr: '(up{job="mlflow"} == 0) and on() (up{job="ml-exporter"} == 1)'
+        for: 1m
+        labels:
+          severity: critical
+          owner: mlops
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/drift-and-retraining-runbook.md
+          summary: "MLflow không phản hồi kiểm tra HTTP nội bộ."
+          description: "Kiểm tra trạng thái lg-mlflow, log khởi động và quyền truy cập thư mục SQLite."
+      - alert: LGDiskUsageHigh
+        expr: lg:data_disk_usage_percent > 85
+        for: 5m
+        labels:
+          severity: warning
+          owner: platform
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/deploy-oci.md
+          summary: "Filesystem chứa dữ liệu LearnGuard đã dùng trên 85%."
+          description: "Kiểm tra dung lượng tại /opt/learnguard/data và xác định thư mục tăng nhanh trước khi dọn dẹp."
+      - alert: LGContainerDown
+        expr: lg:container_up == 0
+        for: 2m
+        labels:
+          severity: critical
+          owner: platform
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/deploy-oci.md
+          summary: "cAdvisor không thấy container {{ $labels.name }} đang chạy."
+          description: "Kiểm tra docker compose ps và log container trên VM để xác định lỗi khởi động hoặc dừng bất thường."

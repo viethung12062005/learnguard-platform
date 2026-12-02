@@ -1,0 +1,196 @@
+# Opt-in OCI observability overlay. Load after production and TLS (when enabled).
+x-mlops-defaults: &mlops-defaults
+  profiles: [mlops]
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "5"
+
+services:
+  frontend:
+    networks:
+      - lg_mlops_ui
+    volumes:
+      - type: bind
+        source: ./.htpasswd
+        target: /etc/nginx/mlops.htpasswd
+        read_only: true
+        bind:
+          create_host_path: false
+
+  ml-worker:
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MLFLOW_EXPERIMENT_NAME: learnguard-early-warning
+
+  mlflow:
+    <<: *mlops-defaults
+    image: ghcr.io/mlflow/mlflow:v3.10.1
+    container_name: lg-mlflow
+    user: "10001:10001"
+    mem_limit: 768m
+    read_only: true
+    tmpfs: [/tmp]
+    entrypoint: [mlflow]
+    environment:
+      HOME: /mlflow
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MLFLOW_ENABLE_REMOTE_ASSISTANT: "false"
+    command:
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=1
+      - --backend-store-uri=sqlite:////mlflow/mlflow.db
+      - --serve-artifacts
+      - --artifacts-destination=/mlflow/artifacts
+      # v3.10.1 prefixes the UI and leaves the worker's REST API at /api/.
+      - --static-prefix=/mlflow
+      - --allowed-hosts=mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1,127.0.0.1:5000,${SERVER_NAME:?Set SERVER_NAME to the TLS host}
+      - --cors-allowed-origins=https://${SERVER_NAME}
+    volumes:
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/mlflow:/mlflow
+    networks: [lg_backend_net, lg_mlops_ui]
+    healthcheck:
+      test: [CMD, python, -I, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/mlflow/health', timeout=3).read()"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 45s
+
+  ml-exporter:
+    <<: *mlops-defaults
+    image: python:3.12.16-slim-bookworm
+    container_name: lg-ml-exporter
+    user: "10001:10001"
+    mem_limit: 64m
+    read_only: true
+    command: [python, -I, -B, /opt/learnguard/deploy/mlops/exporter.py]
+    environment:
+      LG_ARTIFACTS_DIR: /mnt/data/artifacts
+    volumes:
+      - type: bind
+        source: ../mlops/exporter.py
+        target: /opt/learnguard/deploy/mlops/exporter.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts:/mnt/data/artifacts:ro
+    networks: [lg_backend_net]
+
+  prometheus:
+    profiles: [observability, mlops]
+    mem_limit: 512m
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+    volumes:
+      - type: bind
+        source: ../mlops/prometheus.yml
+        target: /etc/prometheus/prometheus.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../mlops/alerts.yml
+        target: /etc/prometheus/alerts.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/prometheus:/prometheus
+
+  node-exporter:
+    profiles: [observability, mlops]
+    command: [--path.rootfs=/host]
+    volumes:
+      - /:/host:ro,rslave
+
+  cadvisor:
+    profiles: [observability, mlops]
+
+  alertmanager:
+    <<: *mlops-defaults
+    image: prom/alertmanager:v0.29.0
+    container_name: lg-alertmanager
+    user: "65534:65534"
+    mem_limit: 64m
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /etc/alertmanager/secrets:uid=65534,gid=65534,mode=0700
+    environment:
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        config=/etc/alertmanager/alertmanager.yml
+        if [ -n "$${SMTP_PASSWORD}" ] && [ -n "$${SMTP_USERNAME}" ] && [ -n "$${ALERT_EMAIL_TO}" ]; then
+          case "$${SMTP_USERNAME}" in *[!A-Za-z0-9._%+@-]*) echo "invalid characters in SMTP_USERNAME" >&2; exit 1 ;; esac
+          case "$${ALERT_EMAIL_TO}" in *[!A-Za-z0-9._%+@-]*) echo "invalid characters in ALERT_EMAIL_TO" >&2; exit 1 ;; esac
+          umask 077
+          printf '%s\n' "$${SMTP_PASSWORD}" > /etc/alertmanager/secrets/smtp_password
+          sed -e 's/^\([[:blank:]]*\)# LG_EMAIL /\1/' \
+              -e "s|__SMTP_USER__|$${SMTP_USERNAME}|g" \
+              -e "s|__ALERT_EMAIL_TO__|$${ALERT_EMAIL_TO}|g" "$${config}" > /tmp/alertmanager.yml
+          config=/tmp/alertmanager.yml
+        fi
+        unset SMTP_PASSWORD
+        exec /bin/alertmanager --config.file="$${config}" --storage.path=/alertmanager --cluster.listen-address=
+    volumes:
+      - type: bind
+        source: ../mlops/alertmanager.yml
+        target: /etc/alertmanager/alertmanager.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/alertmanager:/alertmanager
+    networks: [lg_backend_net, lg_mlops_egress]
+
+  grafana:
+    <<: *mlops-defaults
+    image: grafana/grafana-oss:13.0.2
+    container_name: lg-grafana
+    user: "472:472"
+    mem_limit: 384m
+    read_only: true
+    tmpfs: [/tmp]
+    environment:
+      GF_SERVER_ROOT_URL: https://${SERVER_NAME:?Set SERVER_NAME to the TLS host}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Run bootstrap-app.sh --phase env first}
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - type: bind
+        source: ../mlops/grafana/provisioning
+        target: /etc/grafana/provisioning
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../mlops/grafana/dashboards
+        target: /var/lib/grafana/dashboards
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/grafana:/var/lib/grafana
+    networks: [lg_backend_net, lg_mlops_ui]
+
+networks:
+  lg_mlops_ui:
+    internal: true
+  # The backend network is internal. Only Alertmanager needs outbound HTTPS.
+  lg_mlops_egress: {}
