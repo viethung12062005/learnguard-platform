@@ -156,7 +156,7 @@ Cả production (`scripts/oci/run-ml.sh`) lẫn Airflow worker (`airflow/config/
 ## 8. Bảo mật cho các UI luôn mở
 
 - **Basic Auth & mật khẩu mạnh:** cả 4 route `/grafana/`, `/mlflow/`, `/airflow/`, `/kafka/` yêu cầu Basic Auth (`/etc/nginx/mlops.htpasswd`, SHA-512 crypt từ mật khẩu 48 ký tự hex tự sinh). Grafana và Airflow có thêm lớp đăng nhập tài khoản `admin` riêng.
-- **Giới hạn tần suất (Rate Limiting):** `deploy/docker/nginx.fe.tls.conf` định nghĩa vùng `mlops_ui_limit` (`10r/s`, `burst=30`, `nodelay`, trả HTTP `429`) áp dụng cho cả 4 route UI nhằm chống brute-force và spam request.
+- **Giới hạn tần suất (Rate Limiting):** `deploy/docker/nginx.fe.tls.conf` định nghĩa vùng `mlops_ui_limit` (`30r/s`, `burst=120`, `nodelay`, trả HTTP `429`) áp dụng cho cả 4 route UI nhằm chống brute-force và spam request.
 - **Rủi ro trung thực về `docker-socket-proxy`:** `tecnativa/docker-socket-proxy:0.3.0` bật `CONTAINERS=1` và `POST=1` để Airflow khởi chạy `DockerOperator`. Proxy này chỉ lọc theo phương thức HTTP và đường dẫn URL, **không lọc nội dung request body** (nên nếu tiến trình bên trong `lg-airflow-scheduler` bị chiếm quyền, kẻ tấn công có thể gọi API tạo container đặc quyền hoặc mount thư mục host). Để giảm thiểu rủi ro:
   1. `docker-socket-proxy` chỉ nằm trên mạng nội bộ `lg_airflow_socket_net` (`internal: true`) mà duy nhất `lg-airflow-scheduler` truy cập được.
   2. Endpoint thực thi nội bộ `/airflow/execution/` bị Nginx chặn trả `404`.
