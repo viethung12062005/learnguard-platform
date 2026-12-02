@@ -15,7 +15,7 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
 
-import bump_sources  # noqa: E402
+import bump_sources
 
 OLD_API_SHA = "1111111111111111111111111111111111111111"
 OLD_ML_SHA = "2222222222222222222222222222222222222222"

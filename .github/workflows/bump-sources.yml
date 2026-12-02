@@ -91,7 +91,17 @@ jobs:
           git add deploy/releases/sources.yaml
           git commit -m "$PR_TITLE"
           head_sha="$(git rev-parse HEAD)"
-          git push --force origin "$ROLLING_BRANCH"
+          # Do not re-push identical content: a new commit would restart the PR checks every 15 minutes.
+          remote_tree=""
+          if git fetch --quiet origin "$ROLLING_BRANCH" 2>/dev/null; then
+            remote_tree="$(git rev-parse 'FETCH_HEAD^{tree}')"
+          fi
+          if [ -n "$remote_tree" ] && [ "$remote_tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+            head_sha="$(git rev-parse FETCH_HEAD)"
+            echo "Rolling branch already has this bump (${head_sha}); not pushing again."
+          else
+            git push --force origin "$ROLLING_BRANCH"
+          fi
 
           pr_number="$(gh pr list --base main --head "$ROLLING_BRANCH" --state open --json number --jq '.[0].number // empty')"
           if [ -n "$pr_number" ]; then
@@ -115,26 +125,58 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Wait up to 5 minutes for at least one check run to register on the PR head SHA.
-          checks_found=0
-          for _ in $(seq 1 20); do
-            count="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" --jq '.total_count')"
-            if [ "${count:-0}" -gt 0 ]; then
-              checks_found=1
+          # Every one of these must exist on the PR head and succeed before anything is merged:
+          # a partial set (e.g. only the fast L1 job) must never be enough.
+          required=(
+            "L1 Guardrails: Shell, Ruff, Compose & Manifests"
+            "L2-L5 Gates: Contracts, Behavioral (MFT/INV/DIR) & Drift Retraining"
+            "Build & scan (api, arm64)"
+            "Build & scan (fe, arm64)"
+            "Build & scan (ml, arm64)"
+          )
+          names_on_head() {
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" --jq '.check_runs[].name' | sort -u
+          }
+
+          # Wait up to 10 minutes for the whole required set to register on the PR head SHA.
+          all_present=0
+          for _ in $(seq 1 40); do
+            present="$(names_on_head)"
+            missing=0
+            for name in "${required[@]}"; do
+              grep -qxF "$name" <<<"$present" || missing=1
+            done
+            if [ "$missing" -eq 0 ]; then
+              all_present=1
               break
             fi
             sleep 15
           done
 
-          if [ "$checks_found" -ne 1 ]; then
-            msg="No CI checks appeared for PR #${PR_NUMBER} (${HEAD_SHA}) within 5 minutes; skipping auto-merge."
+          if [ "$all_present" -ne 1 ]; then
+            msg="Required CI checks did not all appear for PR #${PR_NUMBER} (${HEAD_SHA}) within 10 minutes; skipping auto-merge."
             echo "::warning::${msg}"
             printf '\n> %s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
+          verified=0
           if gh pr checks "$PR_NUMBER" --watch --fail-fast; then
-            gh pr merge "$PR_NUMBER" --squash --delete-branch
+            # Re-read the final result of each required check on exactly this commit.
+            verified=1
+            runs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs")"
+            for name in "${required[@]}"; do
+              concl="$(jq -r --arg n "$name" '[.check_runs[] | select(.name == $n)] | sort_by(.completed_at) | last | .conclusion // "missing"' <<<"$runs")"
+              if [ "$concl" != "success" ]; then
+                verified=0
+                echo "::warning::Required check '${name}' is '${concl}'."
+              fi
+            done
+          fi
+
+          if [ "$verified" -eq 1 ]; then
+            # Merge exactly the commit that was verified; fail if the branch moved meanwhile.
+            gh pr merge "$PR_NUMBER" --squash --delete-branch --match-head-commit "$HEAD_SHA"
             gh workflow run release-oci.yml --ref main -f deploy=true
             printf '\nAuto-merged PR #%s and dispatched %s (%s).\n' "$PR_NUMBER" "\`release-oci.yml\`" "\`deploy=true\`" >> "$GITHUB_STEP_SUMMARY"
           else
