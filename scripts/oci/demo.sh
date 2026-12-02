@@ -11,7 +11,7 @@ Usage: demo.sh <command> [args]
   journey-prep
   llm-fail on|off
   fault api|db|frontend [--crash] --yes
-        (default: docker stop, needs 'recover'; --crash: docker kill, the container restarts by itself)
+        (default: docker stop, needs 'recover'; --crash: kill the main process, the container restarts by itself)
   recover
   health
 EOF
@@ -453,7 +453,7 @@ YAML
     if [[ "$fault_yes" != true ]]; then
       printf '[demo] REFUSED: fault %s requires --yes.\n' "$fault_target" >&3
       if [[ "$fault_crash" == true ]]; then
-        printf '[demo] Would run: docker kill %s (a crash: restart: unless-stopped restarts it by itself; data and volumes are NOT removed).\n' "$container" >&3
+        printf '[demo] Would kill the main process of %s (a crash: restart: unless-stopped restarts it by itself; data and volumes are NOT removed).\n' "$container" >&3
         printf '[demo] Re-run with: scripts/oci/demo.sh fault %s --crash --yes\n' "$fault_target" >&3
       else
         printf '[demo] Would run: docker stop %s (data and volumes are NOT removed).\n' "$container" >&3
@@ -464,7 +464,15 @@ YAML
     fi
     if [[ "$fault_crash" == true ]]; then
       printf '[demo] Injecting a crash: killing %s (volumes/data preserved)...\n' "$container" >&3
-      docker kill "$container"
+      running="$(docker inspect --format '{{.State.Running}}' "$container")" || fail "Cannot inspect $container."
+      [[ "$running" == true ]] || fail "$container is not running."
+      pid="$(docker inspect --format '{{.State.Pid}}' "$container")" || fail "Cannot inspect PID for $container."
+      [[ "$pid" =~ ^[0-9]+$ ]] || fail "Invalid PID for $container."
+      while [[ "$pid" == 0* && ${#pid} -gt 1 ]]; do pid="${pid#0}"; done
+      if [[ ${#pid} -gt 7 ]] || (( pid <= 1 )); then
+        fail "Invalid PID for $container."
+      fi
+      "${SUDO[@]}" kill -9 "$pid"
       printf '[demo] Killed %s. Docker should restart it by itself (restart: unless-stopped); watch with: scripts/oci/demo.sh health\n' "$container" >&3
     else
       printf '[demo] Injecting controlled fault: stopping %s (volumes/data preserved)...\n' "$container" >&3
