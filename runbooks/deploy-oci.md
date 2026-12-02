@@ -16,6 +16,24 @@ export OCI_HOST=161.118.219.146 OCI_REGION=ap-singapore-1
 
 Expected: no output. Confirm the plugin shows `RUNNING` under the instance's Oracle Cloud Agent tab, and TCP 80/443 are open in the OCI security list and host firewall. CI does not need SSH; keep port 22 closed to CI.
 
+## Operator access through Bastion
+
+An operator with OCI IAM permission to create Bastion sessions can connect without public SSH ingress or a client IP allow-list. Confirm the VM is running and its Bastion Oracle Cloud Agent plugin is enabled and running. Obtain `bastion_id` and `instance_id` from Terraform outputs, and use an existing local SSH key pair; never commit keys or secrets.
+
+Create a managed SSH session for `lgops` with a three-hour lifetime:
+
+```bash
+oci bastion session create-managed-ssh --bastion-id '<bastion-id>' --target-resource-id '<instance-id>' --target-os-username lgops --ssh-public-key-file '<path-to-public-key>' --session-ttl-in-seconds 10800
+```
+
+Wait until the returned session reaches `ACTIVE`, then retrieve its connection command:
+
+```bash
+oci bastion session get --session-id '<session-id>' --query 'data."ssh-metadata".command' --raw-output
+```
+
+Run the returned SSH command locally, replacing its private-key placeholder with the matching local private key path. The session expires after three hours; create another session when needed.
+
 ## One-time setup
 
 1. An OCI administrator creates a dedicated CI user and API signing key, limits its IAM policy to the required instance and Run Command operations, and records the user OCID, tenancy OCID and fingerprint. Keep the private key in a protected local file. Review the Terraform IAM policy before granting it; test least privilege against the actual compartment.

@@ -88,11 +88,17 @@ variable "operator_ssh_public_key" {
 variable "enable_ssh_ingress" {
   description = <<-EOT
     Operator break-glass SSH. true (default, keeps the current VM reachable) = port 22 open to
-    allowed_ssh_cidrs. false = ALL port-22 ingress rules are removed from the security list
-    (CI never needs SSH; use the OCI Console / Run Command instead).
+    allowed_ssh_cidrs. false = direct operator port-22 ingress rules are removed; the
+    subnet rule for Bastion remains. CI never needs SSH.
   EOT
   type        = bool
   default     = true
+}
+
+variable "bastion_client_cidrs" {
+  description = "Client CIDRs permitted to connect to Bastion; IAM and session SSH keys control access."
+  type        = list(string)
+  default     = ["0.0.0.0/0"]
 }
 
 variable "allowed_ssh_cidrs" {
