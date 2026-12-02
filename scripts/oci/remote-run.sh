@@ -148,7 +148,7 @@ main() {
   log "Command created: ${cmd_id}"
 
   # --- poll with backoff -----------------------------------------------------
-  local poll_min="${RR_POLL_MIN:-3}" poll_max="${RR_POLL_MAX:-15}" delivery_wait="${RR_DELIVERY_WAIT:-300}"
+  local poll_min="${RR_POLL_MIN:-3}" poll_max="${RR_POLL_MAX:-15}" delivery_wait="${RR_DELIVERY_WAIT:-600}"  # the agent polls every ~3-4 min; 300 s gave false "not picked up" errors
   local interval="${poll_min}" start now elapsed=0 last_ok started_running=false
   local state="" exec_json="" last_state=""
   start="$(date +%s)"; last_ok="${start}"

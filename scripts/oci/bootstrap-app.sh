@@ -35,7 +35,6 @@ COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
 ENV_FILE="${COMPOSE_DIR}/.env"
 TEMPLATE_FILE="${COMPOSE_DIR}/.env.prod.example"
 CERT_DIR="${LG_BASE}/certs"
-PREAUTH_DIR="${LG_BASE}/preauth"
 WEBROOT="/var/www/certbot"
 RENEW_BEFORE_SECS=1209600   # treat a cert as "valid" only if it lives > 14 more days
 
@@ -87,49 +86,6 @@ cert_state() {
 }
 
 # --- phase: env --------------------------------------------------------------
-# Pre-auth Basic Auth credentials (Q-AUTH), until the backend ships JWT auth. Idempotent: the
-# password is generated once and kept; the htpasswd is rewritten only when missing or stale.
-# Lives in ${PREAUTH_DIR} (outside deploy/) because run-deploy.sh rsyncs deploy/ with --delete-after.
-# The operator reads the password once over SSH from credentials; it is never logged.
-phase_preauth() (
-  umask 077
-  local creds="${PREAUTH_DIR}/credentials" htpasswd_file="${PREAUTH_DIR}/htpasswd"
-  local user password salt hash current
-  "${SUDO[@]}" install -d -m 0750 -o "$(id -u)" -g "$(id -g)" "${PREAUTH_DIR}"
-  password=""
-  [[ -s "${creds}" ]] && password="$(get_kv PREAUTH_PASSWORD "${creds}")"
-  if [[ -z "${password}" ]]; then
-    user="${PREAUTH_USER:-learnguard}"
-    [[ "${user}" =~ ^[A-Za-z0-9_.-]+$ ]] || die "PREAUTH_USER must match [A-Za-z0-9_.-]+."
-    password="$(openssl rand -hex 16)"
-    touch "${creds}"; chmod 0600 "${creds}"
-    set_kv PREAUTH_USER "${user}" "${creds}"
-    set_kv PREAUTH_PASSWORD "${password}" "${creds}"
-    log "Generated pre-auth Basic Auth credentials (stored in ${creds}, value redacted)."
-  fi
-  user="$(get_kv PREAUTH_USER "${creds}")"
-  [[ "${user}" =~ ^[A-Za-z0-9_.-]+$ && -n "${password}" ]] || die "Invalid pre-auth credentials in ${creds}."
-
-  # Re-hash with the stored salt so an unchanged password leaves the file byte-identical.
-  current=""
-  [[ -s "${htpasswd_file}" ]] && current="$(head -n 1 "${htpasswd_file}")"
-  salt="$(awk -F'$' '{ print $3 }' <<< "${current#*:}")"
-  if [[ "${current%%:*}" == "${user}" && -n "${salt}" ]] \
-     && [[ "${current}" == "${user}:$(openssl passwd -6 -salt "${salt}" -stdin <<< "${password}")" ]]; then
-    log "Pre-auth htpasswd up to date."
-  else
-    hash="$(openssl passwd -6 -stdin <<< "${password}")"
-    # Group 101 = nginx in the frontend container; 0640 lets its worker read the bind-mounted file.
-    if [[ -e "${htpasswd_file}" ]]; then
-      # Rewrite in place (same inode): a Docker single-file bind mount keeps following the old inode.
-      "${SUDO[@]}" tee "${htpasswd_file}" >/dev/null <<< "${user}:${hash}"
-    else
-      "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${htpasswd_file}" <<< "${user}:${hash}"
-    fi
-    log "Wrote pre-auth htpasswd for user '${user}'."
-  fi
-)
-
 phase_mlops_env() (
   umask 077
   local credentials="${COMPOSE_DIR}/.mlops-credentials"
@@ -176,7 +132,6 @@ phase_mlops_env() (
   "${SUDO[@]}" install -d -m 0750 -o 472 -g 472 "${data_root}/grafana"
   "${SUDO[@]}" install -d -m 0750 -o 65534 -g 65534 "${data_root}/prometheus" "${data_root}/alertmanager"
 )
-
 # Seed account credentials (advisor/admin). Never prints values, never overwrites existing ones.
 # .app-accounts holds "email:password" lines (0600) so the operator can read them once over SSH.
 phase_app_accounts() (
@@ -243,7 +198,6 @@ phase_env() {
     [[ "${line#*=}" == *REPLACE_WITH_* ]] && bad+=("${key}")
   done < "${ENV_FILE}"
   [[ "${#bad[@]}" -eq 0 ]] || die "Unresolved placeholder(s) in .env: ${bad[*]}"
-  phase_preauth
   phase_app_accounts
   if [[ "$(get_kv ENABLE_MLOPS "${ENV_FILE}")" == "true" ]]; then
     phase_mlops_env

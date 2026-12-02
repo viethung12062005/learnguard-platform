@@ -92,7 +92,7 @@ class TrackingTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()) as output:
                 try:
                     tracking._worker(command[-1], json.loads(input))
-                except Exception:
+                except Exception:  # noqa: BLE001 — simulate subprocess non-zero exit
                     return subprocess.CompletedProcess(command, 1, output.getvalue().encode())
             return subprocess.CompletedProcess(command, 0, output.getvalue().encode())
 

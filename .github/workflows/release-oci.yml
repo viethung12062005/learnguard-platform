@@ -141,6 +141,12 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Changes once a day: busts the cached OS-upgrade layer so security fixes released since the
+      # last cached build (e.g. a new libcrypto3) are not frozen out of the image.
+      - name: OS patch date
+        id: patch
+        run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
       - name: Build image (linux/arm64) for scanning
         uses: docker/build-push-action@v6
         with:
@@ -149,6 +155,7 @@ jobs:
           platforms: linux/arm64
           load: true
           push: false
+          build-args: OS_PATCH_DATE=${{ steps.patch.outputs.date }}
           tags: ${{ env.IMAGE_REF }}
           cache-from: type=gha,scope=${{ matrix.component }}-arm64
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-arm64
@@ -216,6 +223,13 @@ jobs:
               exit 1
             fi
             ref="${repo}@${digest}"
+            # The VM is Ampere ARM: refuse an image without linux/arm64 (e.g. an amd64 build that
+            # another workflow pushed to the same :sha tag) instead of failing later at `docker pull`.
+            img="$(docker buildx imagetools inspect "${ref}" --format '{{json .Image}}')"
+            if ! jq -e 'if has("architecture") then .architecture == "arm64" else (keys | any(startswith("linux/arm64"))) end' <<<"${img}" >/dev/null; then
+              echo "::error::${comp} image ${ref} has no linux/arm64 variant; the :${GITHUB_SHA} tag was overwritten by a non-arm64 build"
+              exit 1
+            fi
             echo "${comp}_image=${ref}" >> "${GITHUB_OUTPUT}"
             echo "- \`${comp}\`: \`${ref}\`" >> "${GITHUB_STEP_SUMMARY}"
           done

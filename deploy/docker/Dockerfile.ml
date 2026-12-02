@@ -44,8 +44,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Apply Debian security patches and create the unprivileged user (UID/GID 10001).
-RUN apt-get update && \
+# Apply latest Debian security patches (e.g. zlib1g), remove system setuptools/ensurepip outside /opt/venv, and create unprivileged user (UID/GID 10001).
+# CI passes OS_PATCH_DATE (changes daily) so the layer cache cannot keep serving an old `apt-get upgrade`.
+ARG OS_PATCH_DATE=unset
+RUN echo "os patch date: ${OS_PATCH_DATE}" && \
+    apt-get update && \
     apt-get upgrade -y --no-install-recommends && \
     rm -rf /var/lib/apt/lists/* && \
     groupadd --gid 10001 learnguard && \

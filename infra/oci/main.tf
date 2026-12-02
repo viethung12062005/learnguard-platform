@@ -1,6 +1,7 @@
 locals {
-  name = "learnguard-${var.environment}"
-  tags = { project = "learnguard", env = var.environment, managed-by = "terraform" }
+  name               = "learnguard-${var.environment}"
+  tags               = { project = "learnguard", env = var.environment, managed-by = "terraform" }
+  public_subnet_cidr = "10.0.1.0/24"
 }
 
 data "oci_identity_availability_domains" "ads" {
@@ -53,6 +54,15 @@ resource "oci_core_security_list" "sl" {
     protocol    = "all"
   }
 
+  ingress_security_rules {
+    source   = local.public_subnet_cidr
+    protocol = "6"
+    tcp_options {
+      min = 22
+      max = 22
+    }
+  }
+
   dynamic "ingress_security_rules" {
     for_each = var.enable_ssh_ingress ? var.allowed_ssh_cidrs : []
     content {
@@ -91,11 +101,21 @@ resource "oci_core_subnet" "public" {
   compartment_id             = var.tenancy_ocid
   vcn_id                     = oci_core_vcn.vcn.id
   display_name               = "${local.name}-public"
-  cidr_block                 = "10.0.1.0/24"
+  cidr_block                 = local.public_subnet_cidr
   route_table_id             = oci_core_route_table.rt.id
   security_list_ids          = [oci_core_security_list.sl.id]
   dns_label                  = "pub"
   prohibit_public_ip_on_vnic = false
+}
+
+resource "oci_bastion_bastion" "bastion" {
+  bastion_type                 = "STANDARD"
+  compartment_id               = var.tenancy_ocid
+  name                         = "learnguard-bastion"
+  target_subnet_id             = oci_core_subnet.public.id
+  client_cidr_block_allow_list = var.bastion_client_cidrs
+  max_session_ttl_in_seconds   = 10800
+  freeform_tags                = local.tags
 }
 
 # ---------------- Persistent data volume (kept on pause) ----------------
@@ -152,6 +172,10 @@ resource "oci_core_instance" "vm" {
     is_monitoring_disabled = false
     plugins_config {
       name          = "Compute Instance Run Command"
+      desired_state = "ENABLED"
+    }
+    plugins_config {
+      name          = "Bastion"
       desired_state = "ENABLED"
     }
   }

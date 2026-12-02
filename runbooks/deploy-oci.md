@@ -16,6 +16,24 @@ export OCI_HOST=161.118.219.146 OCI_REGION=ap-singapore-1
 
 Expected: no output. Confirm the plugin shows `RUNNING` under the instance's Oracle Cloud Agent tab, and TCP 80/443 are open in the OCI security list and host firewall. CI does not need SSH; keep port 22 closed to CI.
 
+## Operator access through Bastion
+
+An operator with OCI IAM permission to create Bastion sessions can connect without public SSH ingress or a client IP allow-list. Confirm the VM is running and its Bastion Oracle Cloud Agent plugin is enabled and running. Obtain `bastion_id` and `instance_id` from Terraform outputs, and use an existing local SSH key pair; never commit keys or secrets.
+
+Create a managed SSH session for `lgops` with a three-hour lifetime:
+
+```bash
+oci bastion session create-managed-ssh --bastion-id '<bastion-id>' --target-resource-id '<instance-id>' --target-os-username lgops --ssh-public-key-file '<path-to-public-key>' --session-ttl-in-seconds 10800
+```
+
+Wait until the returned session reaches `ACTIVE`, then retrieve its connection command:
+
+```bash
+oci bastion session get --session-id '<session-id>' --query 'data."ssh-metadata".command' --raw-output
+```
+
+Run the returned SSH command locally, replacing its private-key placeholder with the matching local private key path. The session expires after three hours; create another session when needed.
+
 ## One-time setup
 
 1. An OCI administrator creates a dedicated CI user and API signing key, limits its IAM policy to the required instance and Run Command operations, and records the user OCID, tenancy OCID and fingerprint. Keep the private key in a protected local file. Review the Terraform IAM policy before granting it; test least privilege against the actual compartment.
@@ -60,24 +78,9 @@ Monitor OCI billing and Always Free eligibility, including Ampere OCPU/memory an
 - **Run Command unavailable:** verify the plugin is RUNNING, agent connectivity, instance IAM and compartment permissions. Read the command execution state; a local polling timeout does not prove the remote command stopped. A command stuck in `ACCEPTED` with `poll ... 404 NotAuthorizedOrNotFound` in `/var/log/oracle-cloud-agent/plugins/runcommand/runcommand.log` means the VM does not match the Run Command dynamic group (it must match the instance OCID); after fixing IAM run `sudo snap restart oracle-cloud-agent`, because the agent's circuit breaker waits hours before retrying.
 - **SSH closed:** Run Command uses the OCI API and agent, so CI has no need for SSH ingress. Restore access only under the operator's separate access policy.
 
-## Pre-auth Basic Auth (until JWT auth ships)
+## Pre-auth Basic Auth (removed)
 
-The deployed backend has no authentication (no `/auth/*` routes; `AUTH_REQUIRED` is not read), so the whole HTTPS site, including `/api/*`, sits behind one nginx Basic Auth realm (`deploy/docker/preauth-basic.inc`). `/healthz` stays open, and requests from `127.0.0.1` on the VM are exempt so smoke tests keep working. Remove the `include` in `nginx.fe.tls.conf` and the two mounts in `docker-compose.tls.yml` once BE-08/BE-09 are live.
-
-`bootstrap-app.sh --phase env` creates the credentials on the first deploy and never rotates them. They live in `/opt/learnguard/preauth/` (outside `deploy/`, which `run-deploy.sh` rsyncs with `--delete-after`). Read them once over SSH as `lgops`, store them in a password manager, and do not paste them into chat, issues or CI logs:
-
-```bash
-sudo -u lgops cat /opt/learnguard/preauth/credentials
-```
-
-Expected: `PREAUTH_USER=learnguard` and `PREAUTH_PASSWORD=<32 hex>`. Verify from any machine:
-
-```bash
-curl -s -o /dev/null -w '%{http_code}\n' https://161-118-219-146.sslip.io/api/predictions/stats   # 401
-curl -s -o /dev/null -w '%{http_code}\n' https://161-118-219-146.sslip.io/healthz                  # 200
-```
-
-To rotate, delete `/opt/learnguard/preauth/credentials` on the VM and deploy again (a new password is generated and the htpasswd rewritten); `docker exec lg-frontend nginx -s reload` is not needed because nginx re-reads the file per request. Because the browser caches Basic Auth per realm, close the tab or use a private window after a rotation.
+The temporary nginx Basic Auth realm that protected the site before the backend had JWT auth is gone: the backend now authenticates every request (`/api/auth/login`, bearer tokens, role checks) and the smoke test asserts that an unauthenticated `/api/predictions` returns 401. `/healthz` stays public. After the first deploy without it you can delete the unused files on the VM: `sudo rm -rf /opt/learnguard/preauth`.
 
 ## Application accounts (advisor and admin)
 

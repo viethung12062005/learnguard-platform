@@ -30,11 +30,12 @@ class PipelineTrackingTest(unittest.TestCase):
             args[-1].drift_report = SimpleNamespace(decision="UNKNOWN")
             raise original
 
-        with tempfile.TemporaryDirectory() as root, patch.object(
-            pipeline, "_run_continual_pipeline", side_effect=fail
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch.object(pipeline, "_run_continual_pipeline", side_effect=fail),
+            self.assertRaises(RuntimeError) as caught,
         ):
-            with self.assertRaises(RuntimeError) as caught:
-                pipeline.run_continual_pipeline(root, root)
+            pipeline.run_continual_pipeline(root, root)
         self.assertIs(caught.exception, original)
 
     def test_invalid_tracking_record_preserves_pipeline_exit_code(self):

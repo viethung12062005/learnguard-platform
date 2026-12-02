@@ -9,7 +9,14 @@ from unittest.mock import Mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy/streaming"))
 
 from consumer import LakeConsumer, commit_flushed
-from contract import EVENTS, PIPELINE, REGISTRATIONS, Catalog, invalid_ratio, student_key
+from contract import (
+    EVENTS,
+    PIPELINE,
+    REGISTRATIONS,
+    Catalog,
+    invalid_ratio,
+    student_key,
+)
 from producer import publish_run
 
 RUN = "demo-test"
