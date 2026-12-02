@@ -1,4 +1,10 @@
 # Demo-only Airflow services. Combine with the production, mlops and stream overlays.
+x-airflow-logging: &airflow-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 x-airflow-env: &airflow-env
   AIRFLOW__CORE__EXECUTOR: LocalExecutor
   AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
@@ -21,6 +27,9 @@ x-airflow-env: &airflow-env
   LG_ML_HOST_SCRIPTS: ${LG_DEMO_REPO:-/opt/learnguard/repo}/deploy/ml
   LG_AIRFLOW_HOST_CONFIG: ${LG_DEMO_REPO:-/opt/learnguard/repo}/airflow/config
   LG_ML_LOCK: ${LG_DEMO_BASE:-/opt/learnguard}/.ml.lock
+  LG_DEMO_SCHEDULE_CRON: ${LG_DEMO_SCHEDULE_CRON:-0 */6 * * *}
+  LG_DEMO_KEEP_RUNS: ${LG_DEMO_KEEP_RUNS:-20}
+  LG_AIRFLOW_LOG_RETENTION_DAYS: ${LG_AIRFLOW_LOG_RETENTION_DAYS:-14}
   POSTGRES_DB: ${POSTGRES_DB:-learnguard}
   LEARNGUARD_CUTOFF_DAY: ${LEARNGUARD_CUTOFF_DAY:-27}
 
@@ -30,6 +39,7 @@ x-airflow-common: &airflow-common
   profiles: [demo]
   environment: *airflow-env
   restart: unless-stopped
+  logging: *airflow-logging
   security_opt: [no-new-privileges:true]
   networks: [lg_airflow_net]
 
@@ -40,6 +50,7 @@ services:
     container_name: lg-airflow-db
     profiles: [demo]
     restart: unless-stopped
+    logging: *airflow-logging
     environment:
       POSTGRES_DB: airflow
       POSTGRES_USER: airflow
@@ -109,8 +120,8 @@ services:
       - ../../airflow/dags:/opt/airflow/dags:ro
       - ../streaming/contract.py:/opt/airflow/lg-streaming/contract.py:ro
       - airflow_task_logs:/opt/airflow/logs
-      - ${LG_DATA_ROOT:-/opt/learnguard/data}/lake:/mnt/data/lake:ro
-      - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad_sim:/mnt/data/oulad_sim:ro
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/lake:/mnt/data/lake:rw
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad_sim:/mnt/data/oulad_sim:rw
       - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad:/mnt/data/oulad:ro
       - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts:/mnt/data/artifacts:rw
       - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts-demo:/mnt/data/artifacts-demo:rw
@@ -151,6 +162,7 @@ services:
     profiles: [demo]
     user: "10001:10001"
     restart: unless-stopped
+    logging: *airflow-logging
     entrypoint: [mlflow]
     command:
       - server
@@ -182,6 +194,7 @@ services:
     container_name: lg-docker-socket-proxy
     profiles: [demo]
     restart: unless-stopped
+    logging: *airflow-logging
     environment:
       CONTAINERS: "1"
       POST: "1"

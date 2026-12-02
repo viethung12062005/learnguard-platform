@@ -77,6 +77,38 @@ case "$cmd" in
     esac
     exit 0
     ;;
+  exec)
+    shift
+    target="${1:-}"
+    shift || true
+    case "$target" in
+      lg-prometheus)
+        if [[ "${STUB_PROM_FAIL:-false}" == "true" ]]; then
+          exit 1
+        fi
+        default_rules='{"status":"success","data":{"groups":[{"name":"mlops"},{"name":"infra"}]}}'
+        printf '%s\n' "${STUB_PROM_RULES:-$default_rules}"
+        exit 0
+        ;;
+      lg-alertmanager)
+        if [[ "${STUB_AM_FAIL:-false}" == "true" ]]; then
+          exit 1
+        fi
+        printf 'OK\n'
+        exit 0
+        ;;
+      lg-airflow-scheduler)
+        if [[ "$*" == *"variables get demo_schedule_enabled"* ]]; then
+          printf '%s\n' "${STUB_SCHED_VAR:-true}"
+          exit 0
+        fi
+        exit 0
+        ;;
+      *)
+        exit 0
+        ;;
+    esac
+    ;;
   compose)
     exit 0
     ;;
@@ -154,6 +186,18 @@ case "$url" in
   */api/predictions*)
     code="${STUB_PRED_CODE:-200}"
     body='{"items":[{"code_module":"DDD","code_presentation":"2014B","student_key":"aaaa1111bbbb2222","status":"scored"}],"total":5314}'
+    ;;
+  */grafana/)
+    code="${STUB_GRAFANA_CODE:-401}"
+    ;;
+  */mlflow/)
+    code="${STUB_MLFLOW_CODE:-401}"
+    ;;
+  */airflow/)
+    code="${STUB_AIRFLOW_CODE:-401}"
+    ;;
+  */kafka/)
+    code="${STUB_KAFKA_CODE:-401}"
     ;;
 esac
 
@@ -417,6 +461,157 @@ class PrometheusAlertsCoverageTests(unittest.TestCase):
         down_rule = alerts["LGContainerDown"]
         self.assertEqual(down_rule["labels"]["severity"], "critical")
         self.assertIn("lg:container_up == 0", str(down_rule["expr"]))
+
+
+class DemoDoctorTests(unittest.TestCase):
+    """Stub-based tests for scripts/oci/demo.sh doctor (read-only go/no-go)."""
+
+    ALL_CONTAINERS = (
+        "lg-postgres", "lg-api", "lg-frontend",
+        "lg-mlflow", "lg-ml-exporter", "lg-prometheus", "lg-alertmanager",
+        "lg-grafana", "lg-node-exporter", "lg-cadvisor",
+        "lg-kafka", "lg-kafka-ui", "lg-stream-producer", "lg-stream-consumer",
+        "lg-airflow-db", "lg-airflow-apiserver", "lg-airflow-scheduler",
+        "lg-airflow-dag-processor", "lg-docker-socket-proxy",
+    )
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.bin_dir = self.root / "bin"
+        self.bin_dir.mkdir()
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir()
+        self.log_dir = self.root / "logs"
+        self.log_dir.mkdir()
+        self.docker_log = self.root / "docker.log"
+        self.curl_log = self.root / "curl.log"
+        self.docker_log.write_text("", encoding="utf-8")
+        self.curl_log.write_text("", encoding="utf-8")
+
+        _write_executable(self.bin_dir / "docker", DOCKER_STUB)
+        _write_executable(self.bin_dir / "curl", CURL_STUB)
+
+        self.base = self.root / "opt-learnguard"
+        self.live_dir = self.base / "deploy" / "digitalocean"
+        self.live_dir.mkdir(parents=True)
+        self.data_dir = self.base / "data"
+        self.data_dir.mkdir(parents=True)
+        self.env_file = self.live_dir / ".env"
+
+        self.secrets = {
+            "POSTGRES_ADMIN_PASSWORD": "pg-admin-secret-never-print",
+            "LG_API_PASSWORD": "lg-api-secret-never-print",
+            "LG_ML_WRITER_PASSWORD": "lg-ml-secret-never-print",
+            "JWT_SECRET": "jwt-secret-never-print",
+            "GRAFANA_ADMIN_PASSWORD": "grafana-secret-never-print",
+            "MLOPS_BASIC_AUTH": "'mlops:$6$salt$hash-never-print'",
+            "AIRFLOW_ADMIN_PASSWORD": "af-admin-secret-never-print",
+            "AIRFLOW_FERNET_KEY": "fernet-secret-never-print",
+            "AIRFLOW_SECRET_KEY": "af-secret-never-print",
+            "AIRFLOW_JWT_SECRET": "af-jwt-secret-never-print",
+            "AIRFLOW_DB_PASSWORD": "af-db-secret-never-print",
+            "LG_DEMO_ML_WRITER_PASSWORD": "demo-ml-secret-never-print",
+            "LLM_API_KEY": "sk-or-v1-secret-never-print",
+        }
+        self._write_full_env()
+        for c in self.ALL_CONTAINERS:
+            self._set_container(c, status="running", running="true", health="healthy")
+
+        self.meminfo = self.root / "meminfo"
+        self.meminfo.write_text("MemTotal:       24576000 kB\nMemAvailable:   12582912 kB\n", encoding="utf-8")
+
+        prod_champ = self.data_dir / "artifacts" / "model-releases" / "active_release.json"
+        prod_champ.parent.mkdir(parents=True, exist_ok=True)
+        prod_champ.write_text('{"current_release":{"release_id":"release-prod-1"}}\n', encoding="utf-8")
+
+        demo_champ = self.data_dir / "artifacts-demo" / "model-releases" / "active_release.json"
+        demo_champ.parent.mkdir(parents=True, exist_ok=True)
+        demo_champ.write_text('{"current_release":{"release_id":"release-demo-1"}}\n', encoding="utf-8")
+
+        sched_state = self.data_dir / "artifacts-demo" / "demo-schedule" / "state.json"
+        sched_state.parent.mkdir(parents=True, exist_ok=True)
+        sched_state.write_text(
+            '{"last_run_at":"2026-12-02T00:00:00+00:00","last_scenario":"gradual_covariate_drift","last_run_id":"sched-1","total_runs":4}\n',
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _set_container(self, name: str, *, status: str, running: str, health: str) -> None:
+        (self.state_dir / f"{name}.status").write_text(f"{status}\n", encoding="utf-8")
+        (self.state_dir / f"{name}.running").write_text(f"{running}\n", encoding="utf-8")
+        (self.state_dir / f"{name}.health").write_text(f"{health}\n", encoding="utf-8")
+
+    def _write_full_env(self, omit: set[str] | None = None, overrides: dict[str, str] | None = None) -> None:
+        omit = omit or set()
+        entries = {
+            "SERVER_NAME": "demo.example.invalid",
+            "ENABLE_TLS": "false",
+            "HTTP_PORT": "80",
+            "ENABLE_MLOPS": "true",
+            "ENABLE_DEMO": "true",
+            "LG_DATA_ROOT": str(self.data_dir),
+            **self.secrets,
+        }
+        if overrides:
+            entries.update(overrides)
+        lines = [f"{k}={v}" for k, v in entries.items() if k not in omit]
+        self.env_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _run_doctor(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env["PATH"] = f"{self.bin_dir}:{env.get('PATH', '')}"
+        env["LG_BASE"] = str(self.base)
+        env["LG_LOG_DIR"] = str(self.log_dir)
+        env["STUB_DOCKER_LOG"] = str(self.docker_log)
+        env["STUB_CURL_LOG"] = str(self.curl_log)
+        env["STUB_STATE_DIR"] = str(self.state_dir)
+        env["LG_MEMINFO_FILE"] = str(self.meminfo)
+        env["LG_DOCTOR_MIN_DISK_GIB"] = "0"
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            ["bash", str(DEMO_SCRIPT), "doctor"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+
+    def test_doctor_passes_and_never_leaks_secrets(self) -> None:
+        res = self._run_doctor()
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertIn("Doctor result: PASS", res.stdout)
+        self.assertIn("ENABLE_MLOPS=true ENABLE_DEMO=true", res.stdout)
+        self.assertIn("2 rule group(s) loaded", res.stdout)
+        self.assertIn("enabled=true", res.stdout)
+        self.assertIn("gradual_covariate_drift", res.stdout)
+        self.assertIn("release-prod-1", res.stdout)
+        self.assertIn("LLM_API_KEY: set=yes", res.stdout)
+        for secret_val in self.secrets.values():
+            clean = secret_val.strip("'")
+            self.assertNotIn(clean, res.stdout)
+            self.assertNotIn(clean, res.stderr)
+
+    def test_doctor_fails_when_required_secret_or_flag_missing(self) -> None:
+        self._write_full_env(omit={"AIRFLOW_FERNET_KEY"}, overrides={"ENABLE_DEMO": "false", "LLM_API_KEY": ""})
+        res = self._run_doctor()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("AIRFLOW_FERNET_KEY", res.stdout)
+        self.assertIn("ENABLE_DEMO=false", res.stdout)
+        self.assertIn("LLM_API_KEY: set=no", res.stdout)
+        self.assertIn("Doctor result: FAIL", res.stdout)
+
+    def test_doctor_fails_on_unhealthy_container_or_open_ui_or_prom_down(self) -> None:
+        self._set_container("lg-kafka", status="exited", running="false", health="unhealthy")
+        res = self._run_doctor(extra_env={"STUB_GRAFANA_CODE": "200", "STUB_PROM_FAIL": "true", "STUB_AM_FAIL": "true"})
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("lg-kafka=exited", res.stdout)
+        self.assertIn("/grafana/=200", res.stdout)
+        self.assertIn("Prometheus: failed", res.stdout)
+        self.assertIn("Alertmanager: /-/ready unreachable", res.stdout)
 
 
 if __name__ == "__main__":

@@ -85,32 +85,45 @@ cert_state() {
   echo ok
 }
 
+# Generate or recover one secret into .mlops-credentials (0600) and .env. Never prints values.
+ensure_secret() {
+  local key="$1" kind="$2" credentials="$3" val
+  val="$(get_kv "${key}" "${ENV_FILE}")"
+  if [[ -n "${val}" ]]; then
+    return 0
+  fi
+  touch "${credentials}"
+  chmod 0600 "${credentials}"
+  val="$(get_kv "${key}" "${credentials}")"
+  if [[ -z "${val}" ]]; then
+    case "${kind}" in
+      fernet) val="$(openssl rand 32 | base64 | tr '+/' '-_' | tr -d '\n')" ;;
+      hex32)  val="$(openssl rand -hex 32)" ;;
+      hex24)  val="$(openssl rand -hex 24)" ;;
+      *)      die "Unknown secret kind: ${kind}" ;;
+    esac
+    set_kv "${key}" "${val}" "${credentials}"
+  fi
+  set_kv "${key}" "${val}" "${ENV_FILE}"
+}
+
 # --- phase: env --------------------------------------------------------------
 phase_mlops_env() (
   umask 077
   local credentials="${COMPOSE_DIR}/.mlops-credentials"
   local htpasswd_file="${COMPOSE_DIR}/.htpasswd"
-  local grafana_password basic_auth basic_password password_hash
+  local allowlist_file="${COMPOSE_DIR}/.mlops-allowlist.conf"
+  local basic_auth basic_password password_hash allow_cidrs cidr
   local data_root
-  grafana_password="$(get_kv GRAFANA_ADMIN_PASSWORD "${ENV_FILE}")"
+
+  ensure_secret GRAFANA_ADMIN_PASSWORD hex24 "${credentials}"
+
   basic_auth="$(get_kv MLOPS_BASIC_AUTH "${ENV_FILE}")"
   basic_auth="${basic_auth#\'}"
   basic_auth="${basic_auth%\'}"
-
-  # Save generated credentials before updating .env so an interrupted run can recover them.
-  if [[ -z "${grafana_password}" || -z "${basic_auth}" ]]; then
+  if [[ -z "${basic_auth}" ]]; then
     touch "${credentials}"
     chmod 0600 "${credentials}"
-  fi
-  if [[ -z "${grafana_password}" ]]; then
-    grafana_password="$(get_kv GRAFANA_ADMIN_PASSWORD "${credentials}")"
-    if [[ -z "${grafana_password}" ]]; then
-      grafana_password="$(openssl rand -hex 24)"
-      set_kv GRAFANA_ADMIN_PASSWORD "${grafana_password}" "${credentials}"
-    fi
-    set_kv GRAFANA_ADMIN_PASSWORD "${grafana_password}" "${ENV_FILE}"
-  fi
-  if [[ -z "${basic_auth}" ]]; then
     basic_password="$(get_kv MLOPS_BASIC_AUTH_PASSWORD "${credentials}")"
     if [[ -z "${basic_password}" ]]; then
       basic_password="$(openssl rand -hex 24)"
@@ -126,11 +139,47 @@ phase_mlops_env() (
     "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${htpasswd_file}" <<< "${basic_auth}"
   fi
 
+  allow_cidrs="$(get_kv MLOPS_ALLOW_CIDRS "${ENV_FILE}")"
+  if [[ -n "${allow_cidrs}" ]]; then
+    local rules=""
+    local IFS=,
+    for cidr in ${allow_cidrs}; do
+      cidr="${cidr//[[:space:]]/}"
+      [[ -z "${cidr}" ]] && continue
+      [[ "${cidr}" =~ ^[0-9a-fA-F:.]+(/[0-9]{1,3})?$ ]] || die "Invalid CIDR in MLOPS_ALLOW_CIDRS: ${cidr}"
+      rules+="allow ${cidr};"$'\n'
+    done
+    if [[ -n "${rules}" ]]; then
+      rules+="deny all;"$'\n'
+      "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${allowlist_file}" <<< "${rules}"
+    fi
+  elif [[ -f "${allowlist_file}" ]]; then
+    rm -f "${allowlist_file}"
+  fi
+
   data_root="$(get_kv LG_DATA_ROOT "${ENV_FILE}")"
   data_root="${data_root:-/opt/learnguard/data}"
   "${SUDO[@]}" install -d -m 0750 -o 10001 -g 10001 "${data_root}/mlflow" "${data_root}/mlflow/artifacts"
   "${SUDO[@]}" install -d -m 0750 -o 472 -g 472 "${data_root}/grafana"
   "${SUDO[@]}" install -d -m 0750 -o 65534 -g 65534 "${data_root}/prometheus" "${data_root}/alertmanager"
+)
+
+phase_demo_env() (
+  umask 077
+  local credentials="${COMPOSE_DIR}/.mlops-credentials"
+  local data_root
+
+  ensure_secret AIRFLOW_FERNET_KEY fernet "${credentials}"
+  ensure_secret AIRFLOW_ADMIN_PASSWORD hex24 "${credentials}"
+  ensure_secret AIRFLOW_SECRET_KEY hex32 "${credentials}"
+  ensure_secret AIRFLOW_JWT_SECRET hex32 "${credentials}"
+  ensure_secret AIRFLOW_DB_PASSWORD hex24 "${credentials}"
+  ensure_secret LG_DEMO_ML_WRITER_PASSWORD hex24 "${credentials}"
+
+  data_root="$(get_kv LG_DATA_ROOT "${ENV_FILE}")"
+  data_root="${data_root:-/opt/learnguard/data}"
+  "${SUDO[@]}" install -d -m 0755 -o 10001 -g 10001 \
+    "${data_root}/artifacts-demo" "${data_root}/lake" "${data_root}/oulad_sim"
 )
 # Seed account credentials (advisor/admin). Never prints values, never overwrites existing ones.
 # .app-accounts holds "email:password" lines (0600) so the operator can read them once over SSH.
@@ -199,8 +248,14 @@ phase_env() {
   done < "${ENV_FILE}"
   [[ "${#bad[@]}" -eq 0 ]] || die "Unresolved placeholder(s) in .env: ${bad[*]}"
   phase_app_accounts
-  if [[ "$(get_kv ENABLE_MLOPS "${ENV_FILE}")" == "true" ]]; then
+  local mlops_on demo_on
+  mlops_on="$(get_kv ENABLE_MLOPS "${ENV_FILE}")"
+  demo_on="$(get_kv ENABLE_DEMO "${ENV_FILE}")"
+  if [[ "${mlops_on}" == "true" || "${demo_on}" == "true" ]]; then
     phase_mlops_env
+  fi
+  if [[ "${demo_on}" == "true" ]]; then
+    phase_demo_env
   fi
   log "env phase done."
 }
@@ -209,8 +264,15 @@ phase_env() {
 compose_tls() {
   local compose=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_DIR}/docker-compose.prod.yml"
     -f "${COMPOSE_DIR}/docker-compose.tls.yml")
-  if [[ "$(get_kv ENABLE_MLOPS "${ENV_FILE}")" == "true" ]]; then
+  local mlops_on demo_on
+  mlops_on="$(get_kv ENABLE_MLOPS "${ENV_FILE}")"
+  demo_on="$(get_kv ENABLE_DEMO "${ENV_FILE}")"
+  if [[ "${mlops_on}" == "true" || "${demo_on}" == "true" ]]; then
     compose+=(-f "${COMPOSE_DIR}/docker-compose.mlops.yml" --profile mlops)
+  fi
+  if [[ "${demo_on}" == "true" ]]; then
+    compose+=(-f "${COMPOSE_DIR}/docker-compose.demo-stream.yml"
+      -f "${COMPOSE_DIR}/docker-compose.demo-airflow.yml" --profile demo)
   fi
   "${compose[@]}" "$@"
 }

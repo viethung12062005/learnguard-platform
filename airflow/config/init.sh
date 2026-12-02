@@ -38,3 +38,6 @@ sys.exit(0 if any(user["username"] == "admin" for user in json.load(sys.stdin)) 
 fi
 
 airflow pools set lg_ml_worker 1 "One ML worker at a time across the LearnGuard DAGs"
+if ! airflow variables get demo_schedule_enabled >/dev/null 2>&1; then
+  airflow variables set demo_schedule_enabled true
+fi

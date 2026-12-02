@@ -1,12 +1,12 @@
 # Trình diễn LearnGuard trong 18 phút
 
-> **Cần kịch bản quay video 8 phút của hệ thống chạy thật?** Xem [VIDEO-RUNBOOK.md](VIDEO-RUNBOOK.md) (kèm ma trận kiểm chứng [COVERAGE.md](COVERAGE.md)). Tài liệu bên dưới là phiên bản trình diễn dài 18 phút chuyên sâu về hạ tầng, Kafka và Airflow.
+> **Cần kịch bản quay video 8 phút của hệ thống chạy thật?** Xem [VIDEO-RUNBOOK.md](VIDEO-RUNBOOK.md) (kèm hướng dẫn vận hành thường trực [MLOPS-ENABLE.md](MLOPS-ENABLE.md) và ma trận kiểm chứng [COVERAGE.md](COVERAGE.md)). Tài liệu bên dưới là phiên bản trình diễn dài 18 phút chuyên sâu về hạ tầng, Kafka và Airflow.
 
 ## Chuẩn bị trước giờ
 
 - Mở sẵn PR có CI xanh, run của workflow Release/CD, một bản tóm tắt Infrastructure `plan`, và ứng dụng tại `https://<host>/`. Kiểm tra `/healthz` trả HTTP 200.
-- Bật stack bằng **Data Engineering demo on OCI → up**. Dùng **status** để xem container và lần chạy ML gần nhất. Đăng nhập trước vào `/grafana/`, `/mlflow/`, `/airflow/` và `/kafka/`. Hai route cuối cần cấu hình proxy của coordinator. Các URL và readiness **cần kiểm tra trên VM**.
-- Prepare the production champion before starting the demo. `up` copies its release and drift baseline into `artifacts-demo`. Demo predictions go to `learnguard_demo`. Find demo runs in the `learnguard-demo` MLflow experiment.
+- Stack MLOps + demo chạy **thường trực** (`ENABLE_MLOPS=true`, `ENABLE_DEMO=true` trong `.env`, xem [MLOPS-ENABLE.md](MLOPS-ENABLE.md)). Chạy `scripts/oci/demo.sh doctor` để kiểm tra go/no-go và dùng `status` để xem container cùng lần chạy ML gần nhất. Đăng nhập trước vào `/grafana/`, `/mlflow/`, `/airflow/` và `/kafka/`.
+- Prepare the production champion before enabling `ENABLE_DEMO=true`. `demo.sh up` (được gọi tự động khi deploy và idempotent) copies its release and drift baseline into `artifacts-demo`. Demo predictions go to `learnguard_demo`. Find demo runs in the `learnguard-demo` MLflow experiment (bao gồm cả các lượt xoay vòng định kỳ 6 giờ `sched-*`).
 - Chạy thử ba scenario, lưu run ID và chụp Graph, Kafka, Grafana và MLflow. Xác nhận thứ tự outcome và thời gian trên VM. Nếu dùng lại ảnh, nói rõ đó là bằng chứng từ lần chạy thử.
 
 ## Kịch bản

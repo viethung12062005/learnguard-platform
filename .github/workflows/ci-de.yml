@@ -72,11 +72,15 @@ jobs:
           LG_ML_WRITER_PASSWORD=ci-placeholder
           JWT_SECRET=ci-placeholder
           SERVER_NAME=learnguard.example.invalid
+          ENABLE_MLOPS=true
+          ENABLE_DEMO=true
           GRAFANA_ADMIN_PASSWORD=ci-placeholder
           AIRFLOW_ADMIN_PASSWORD=ci-placeholder
           AIRFLOW_DB_PASSWORD=ci-placeholder
           AIRFLOW_FERNET_KEY=ci-placeholder
           AIRFLOW_SECRET_KEY=ci-placeholder
+          AIRFLOW_JWT_SECRET=ci-placeholder
+          LG_DEMO_ML_WRITER_PASSWORD=ci-placeholder
           LG_ML_IMAGE=ghcr.io/example/learnguard-ml@sha256:0000000000000000000000000000000000000000000000000000000000000000
           DUMMY
           docker compose --env-file "$dummy_env" \

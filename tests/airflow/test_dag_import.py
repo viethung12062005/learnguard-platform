@@ -16,8 +16,12 @@ class DagImportTest(unittest.TestCase):
         with patch.object(sys, "path", [str(folder), str(streaming), *sys.path]):
             bag = DagBag(dag_folder=str(folder), safe_mode=True)
         self.assertEqual(bag.import_errors, {})
-        self.assertEqual(set(bag.dags), {"learnguard_drift_retrain", "learnguard_weekly_batch"})
-        for dag in bag.dags.values():
+        self.assertEqual(
+            set(bag.dags),
+            {"learnguard_drift_retrain", "learnguard_weekly_batch", "learnguard_demo_scheduler"},
+        )
+        for dag_id in ("learnguard_drift_retrain", "learnguard_weekly_batch"):
+            dag = bag.dags[dag_id]
             with self.subTest(dag=dag.dag_id):
                 demo = dag.dag_id == "learnguard_drift_retrain"
                 self.assertEqual(dag.is_paused_upon_creation, not demo)
@@ -33,6 +37,18 @@ class DagImportTest(unittest.TestCase):
                                  {"retrain", "quarantine", "no_action"})
                 self.assertEqual(dag.get_task("notify").upstream_task_ids,
                                  {"promote_or_reject", "quarantine", "no_action"})
+
+        sched = bag.dags["learnguard_demo_scheduler"]
+        self.assertFalse(sched.is_paused_upon_creation)
+        self.assertFalse(sched.catchup)
+        self.assertEqual(sched.max_active_runs, 1)
+        self.assertEqual(sched.get_task("check_enabled").downstream_task_ids, {"select_scenario"})
+        self.assertEqual(sched.get_task("select_scenario").downstream_task_ids, {"trigger_pipeline"})
+        trigger_task = sched.get_task("trigger_pipeline")
+        self.assertEqual(trigger_task.trigger_dag_id, "learnguard_drift_retrain")
+        self.assertFalse(trigger_task.wait_for_completion)
+        self.assertEqual(trigger_task.downstream_task_ids, {"enqueue_stream_replay"})
+        self.assertEqual(sched.get_task("enqueue_stream_replay").downstream_task_ids, {"cleanup_old_runs"})
 
 
 if __name__ == "__main__":

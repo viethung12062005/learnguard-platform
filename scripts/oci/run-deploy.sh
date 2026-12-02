@@ -140,11 +140,16 @@ sync_repo() {
   git -C "${repo}" checkout --quiet --force --detach "${SHA}"
   log "Checked out $(git -C "${repo}" rev-parse --short HEAD)"
 
-  log "Syncing deploy/ and scripts/ into ${LG_BASE} (preserving .env, last_good_release.env, data/)"
+  log "Syncing deploy/, scripts/, and airflow/ into ${LG_BASE} (preserving .env, last_good_release.env, data/)"
   rsync -a --delete-after \
-    --exclude '.env' --exclude 'last_good_release.env' --exclude 'data/' --exclude '.htpasswd' --exclude '.mlops-credentials' --exclude '.app-accounts' \
+    --exclude '.env' --exclude 'last_good_release.env' --exclude 'data/' --exclude '.htpasswd' \
+    --exclude '.mlops-credentials' --exclude '.mlops-allowlist.conf' --exclude '.app-accounts' \
+    --exclude 'docker-compose.demo-llm-fail.yml' \
     "${repo}/deploy/" "${LG_BASE}/deploy/"
   rsync -a --delete-after "${repo}/scripts/" "${LG_BASE}/scripts/"
+  if [[ -d "${repo}/airflow" ]]; then
+    rsync -a --delete-after "${repo}/airflow/" "${LG_BASE}/airflow/"
+  fi
   find "${LG_BASE}/scripts" -type f -name '*.sh' -exec chmod 0755 {} +
 }
 

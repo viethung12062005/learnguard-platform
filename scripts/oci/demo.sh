@@ -5,7 +5,10 @@ umask 077
 usage() {
   cat <<'EOF'
 Usage: demo.sh <command> [args]
-  up | down | status
+  up           Idempotent ensure-running for the always-on MLOps + demo stack
+  down         Stop demo stack (maintenance only; ENABLE_DEMO=true restarts it on deploy)
+  status       Show container states and last demo ML run
+  doctor       Read-only go/no-go check (exits non-zero if any required check fails)
   reset [all|RUN_ID]
   scenario <name> [--week N] [--magnitude X] [--run-id ID]
   journey-prep
@@ -31,7 +34,7 @@ fault_crash=false
 
 case "$action" in
   -h|--help) usage; exit 0 ;;
-  up|down|status|journey-prep|recover|health) [[ $# == 1 ]] || fail "$(usage)" ;;
+  up|down|status|doctor|journey-prep|recover|health) [[ $# == 1 ]] || fail "$(usage)" ;;
   reset)
     [[ $# -le 2 ]] || fail "$(usage)"
     run_id="${2-all}"
@@ -125,10 +128,12 @@ on_exit() {
 }
 trap on_exit EXIT
 
-exec 9>"$base/.demo.lock"
-if ! flock -n 9; then
-  echo "[demo] Another demo command is in progress." >&3
-  exit 1
+if [[ "$action" != doctor ]]; then
+  exec 9>"$base/.demo.lock"
+  if ! flock -n 9; then
+    echo "[demo] Another demo command is in progress." >&3
+    exit 1
+  fi
 fi
 
 get_env() {
@@ -142,9 +147,13 @@ export LG_DEMO_REPO="$repo" LG_DEMO_BASE="$base"
 
 if [[ "$action" == up ]]; then
   free -h | tee /dev/fd/3
-  if ! awk '/^MemAvailable:/ {ok = ($2 >= 15 * 1024 * 1024)} END {exit !ok}' /proc/meminfo; then
-    echo "[demo] Need at least 15 GiB of available RAM." >&3
-    exit 1
+  kafka_running="$(docker inspect --format '{{.State.Running}}' lg-kafka 2>/dev/null || echo false)"
+  sched_running="$(docker inspect --format '{{.State.Running}}' lg-airflow-scheduler 2>/dev/null || echo false)"
+  if [[ "$kafka_running" != true || "$sched_running" != true ]]; then
+    if ! awk '/^MemAvailable:/ {ok = ($2 >= 15 * 1024 * 1024)} END {exit !ok}' "${LG_MEMINFO_FILE:-/proc/meminfo}"; then
+      echo "[demo] Need at least 15 GiB of available RAM for a cold start." >&3
+      exit 1
+    fi
   fi
   AIRFLOW_FORWARDED_ALLOW_IPS="$(docker network inspect lg_frontend_net |
     jq -er '[.[0].IPAM.Config[].Subnet | select(type == "string" and length > 0)] | select(length > 0) | join(",")')"
@@ -309,7 +318,7 @@ SQL
     if [[ "$(get_env ENABLE_MLOPS)" != true ]]; then
       "${compose[@]}" stop "${mlops_services[@]}"
     fi
-    printf '[demo] Demo stopped log=%s\n' "$log" >&3
+    printf '[demo] Demo stopped (maintenance only; ENABLE_DEMO=true restarts it on deploy) log=%s\n' "$log" >&3
     ;;
   status)
     states="$("${compose[@]}" ps --all --format json | jq -sr '
@@ -321,6 +330,154 @@ SQL
       | map(if . == null then "-" else tostring end) | @tsv' "$last_run" 2>/dev/null || echo unavailable)"
     printf '[demo] %s\n' "${states:-no containers}" >&3
     printf 'Last demo ML run (id/status/outcome/drift/max_psi/champion) %.230s\nLog %s\n' "$summary" "$log" >&3
+    ;;
+  doctor)
+    resolve_urls
+    doctor_failed=0
+    doc_pass() { printf '[PASS] %s\n' "$*" >&3; }
+    doc_fail() { printf '[FAIL] %s\n' "$*" >&3; doctor_failed=$((doctor_failed + 1)); }
+    doc_warn() { printf '[WARN] %s\n' "$*" >&3; }
+    doc_info() { printf '[INFO] %s\n' "$*" >&3; }
+
+    printf '[demo] Doctor go/no-go check (read-only, %s)\n' "$api_base" >&3
+
+    # 1. Persistent always-on flags
+    flag_mlops="$(get_env ENABLE_MLOPS)"
+    flag_demo="$(get_env ENABLE_DEMO)"
+    if [[ "$flag_mlops" == true && "$flag_demo" == true ]]; then
+      doc_pass "Flags: ENABLE_MLOPS=true ENABLE_DEMO=true"
+    else
+      doc_fail "Flags: ENABLE_MLOPS=${flag_mlops:-unset} ENABLE_DEMO=${flag_demo:-unset} (both must be true)"
+    fi
+
+    # 2. Required .env key names present (never print values)
+    missing_keys=()
+    for req_key in \
+      POSTGRES_ADMIN_PASSWORD LG_API_PASSWORD LG_ML_WRITER_PASSWORD JWT_SECRET SERVER_NAME \
+      GRAFANA_ADMIN_PASSWORD MLOPS_BASIC_AUTH \
+      AIRFLOW_ADMIN_PASSWORD AIRFLOW_FERNET_KEY AIRFLOW_SECRET_KEY AIRFLOW_JWT_SECRET \
+      AIRFLOW_DB_PASSWORD LG_DEMO_ML_WRITER_PASSWORD; do
+      req_val="$(get_env "$req_key")"
+      if [[ -z "$req_val" || "$req_val" == *REPLACE_WITH_* ]]; then
+        missing_keys+=("$req_key")
+      fi
+    done
+    if (( ${#missing_keys[@]} == 0 )); then
+      doc_pass "Env keys: all 13 required keys present (values redacted)"
+    else
+      doc_fail "Env keys missing or placeholder: ${missing_keys[*]}"
+    fi
+
+    # 3. Free RAM & Free Disk
+    mem_kib="$(awk '/^MemAvailable:/ {print $2; exit}' "${LG_MEMINFO_FILE:-/proc/meminfo}" 2>/dev/null || echo 0)"
+    mem_gib=$(( mem_kib / 1024 / 1024 ))
+    min_ram_gib="${LG_DOCTOR_MIN_RAM_GIB:-2}"
+    if (( mem_gib >= min_ram_gib )); then
+      doc_pass "Free RAM: ${mem_gib} GiB available (min ${min_ram_gib} GiB)"
+    else
+      doc_fail "Free RAM: ${mem_gib} GiB available (below min ${min_ram_gib} GiB)"
+    fi
+
+    disk_target="$LG_DATA_ROOT"
+    [[ -d "$disk_target" ]] || disk_target="$(dirname "$disk_target")"
+    disk_kib="$(df -Pk "$disk_target" 2>/dev/null | awk 'NR==2 {print $4}')"
+    disk_kib="${disk_kib:-0}"
+    disk_gib=$(( disk_kib / 1024 / 1024 ))
+    min_disk_gib="${LG_DOCTOR_MIN_DISK_GIB:-10}"
+    if (( disk_gib >= min_disk_gib )); then
+      doc_pass "Free disk (${disk_target}): ${disk_gib} GiB available (min ${min_disk_gib} GiB)"
+    else
+      doc_fail "Free disk (${disk_target}): ${disk_gib} GiB available (below min ${min_disk_gib} GiB)"
+    fi
+
+    # 4. All core + MLOps + demo containers healthy/running
+    bad_containers=()
+    all_containers=(
+      lg-postgres lg-api lg-frontend
+      lg-mlflow lg-ml-exporter lg-prometheus lg-alertmanager lg-grafana lg-node-exporter lg-cadvisor
+      lg-kafka lg-kafka-ui lg-stream-producer lg-stream-consumer
+      lg-airflow-db lg-airflow-apiserver lg-airflow-scheduler lg-airflow-dag-processor lg-docker-socket-proxy
+    )
+    for c in "${all_containers[@]}"; do
+      c_state="$(docker inspect --format '{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' "$c" 2>/dev/null || echo missing)"
+      if [[ "$c_state" != "running/healthy" && "$c_state" != "running" ]]; then
+        bad_containers+=("${c}=${c_state}")
+      fi
+    done
+    if (( ${#bad_containers[@]} == 0 )); then
+      doc_pass "Containers: all ${#all_containers[@]} core+MLOps+demo containers healthy/running"
+    else
+      doc_fail "Containers unhealthy/missing: ${bad_containers[*]}"
+    fi
+
+    # 5. Four UI routes return HTTP 401 without credentials
+    bad_routes=()
+    for route in /grafana/ /mlflow/ /airflow/ /kafka/; do
+      r_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "${api_base}${route}" || echo "000")"
+      if [[ "$r_code" != "401" ]]; then
+        bad_routes+=("${route}=${r_code}")
+      fi
+    done
+    if (( ${#bad_routes[@]} == 0 )); then
+      doc_pass "UI Basic Auth: /grafana/ /mlflow/ /airflow/ /kafka/ all return HTTP 401 without credentials"
+    else
+      doc_fail "UI Basic Auth expected 401, got: ${bad_routes[*]}"
+    fi
+
+    # 6. Prometheus rule groups loaded & Alertmanager reachable
+    prom_rules_json="$(docker exec lg-prometheus wget -q -O - http://127.0.0.1:9090/api/v1/rules 2>/dev/null || true)"
+    prom_groups="$(printf '%s' "$prom_rules_json" | jq -r 'if .status == "success" then (.data.groups | length) else -1 end' 2>/dev/null || echo -1)"
+    if [[ "$prom_groups" =~ ^[0-9]+$ ]] && (( prom_groups > 0 )); then
+      doc_pass "Prometheus: ${prom_groups} rule group(s) loaded"
+    else
+      doc_fail "Prometheus: failed to query /api/v1/rules or 0 rule groups loaded"
+    fi
+
+    if docker exec lg-alertmanager wget -q -O /dev/null http://127.0.0.1:9093/-/ready 2>/dev/null; then
+      doc_pass "Alertmanager: /-/ready OK"
+    else
+      doc_fail "Alertmanager: /-/ready unreachable"
+    fi
+
+    # 7. Schedule switch state and last scheduled demo run time
+    sched_var="$(docker exec lg-airflow-scheduler airflow variables get demo_schedule_enabled 2>/dev/null | tr -d '[:space:]' || true)"
+    sched_state="${sched_var:-true (default)}"
+    sched_file="$LG_DATA_ROOT/artifacts-demo/demo-schedule/state.json"
+    if [[ -r "$sched_file" ]]; then
+      sched_last="$(jq -r '"\(.last_run_at // "unknown") scenario=\(.last_scenario // "?") id=\(.last_run_id // "?") total=\(.total_runs // 0)"' "$sched_file" 2>/dev/null || echo "unparseable")"
+      doc_info "Demo schedule: enabled=${sched_state} | last_run=${sched_last}"
+    else
+      doc_info "Demo schedule: enabled=${sched_state} | last_run=never (awaiting first scheduled tick)"
+    fi
+
+    # 8. Active champion file readable
+    prod_champ="$LG_DATA_ROOT/artifacts/model-releases/active_release.json"
+    if [[ -r "$prod_champ" ]] && prod_rel="$(jq -er '.current_release.release_id // .release_id // .model_version // "present"' "$prod_champ" 2>/dev/null)"; then
+      doc_pass "Production champion: readable (${prod_rel})"
+    else
+      doc_fail "Production champion: missing or unreadable (${prod_champ})"
+    fi
+    demo_champ="$LG_DATA_ROOT/artifacts-demo/model-releases/active_release.json"
+    if [[ -r "$demo_champ" ]] && demo_rel="$(jq -er '.current_release.release_id // .release_id // .model_version // "present"' "$demo_champ" 2>/dev/null)"; then
+      doc_info "Demo champion: readable (${demo_rel})"
+    else
+      doc_warn "Demo champion: not yet seeded (${demo_champ})"
+    fi
+
+    # 9. LLM key set yes/no (never print value)
+    llm_val="$(get_env LLM_API_KEY)"
+    if [[ -n "$llm_val" && "$llm_val" != *REPLACE_WITH_* ]]; then
+      doc_info "LLM_API_KEY: set=yes"
+    else
+      doc_warn "LLM_API_KEY: set=no (briefs degrade to unavailable/fallback_review)"
+    fi
+
+    if (( doctor_failed == 0 )); then
+      printf '[demo] Doctor result: PASS\n' >&3
+    else
+      printf '[demo] Doctor result: FAIL (%d required check(s) failed)\n' "$doctor_failed" >&3
+      exit 1
+    fi
     ;;
   reset)
     load_demo_services

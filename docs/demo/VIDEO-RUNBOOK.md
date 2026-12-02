@@ -2,31 +2,31 @@
 
 Tài liệu này hướng dẫn quay video trình diễn **tối đa 8 phút** trên hệ thống LearnGuard đang chạy thật tại `https://161-118-219-146.sslip.io` (không dùng slide). Kịch bản đáp ứng đủ 5 yêu cầu môn học: **Giới thiệu sản phẩm**, **Luồng sử dụng bình thường**, **AI bất định / lỗi**, **Lỗi hệ thống / phục hồi**, và **Điểm nổi bật & giới hạn**.
 
-Tài liệu liên quan: [COVERAGE.md](COVERAGE.md) (ma trận kiểm chứng), [ARCHITECTURE.md](ARCHITECTURE.md) (sơ đồ kiến trúc), [CHEATSHEET.md](CHEATSHEET.md) (hỏi đáp), [DEMO-GUIDE.md](DEMO-GUIDE.md) (phiên bản dài 18 phút chuyên sâu Data Engineering/MLOps), [runbook OCI](../../runbooks/deploy-oci.md).
+Tài liệu liên quan: [MLOPS-ENABLE.md](MLOPS-ENABLE.md) (vận hành thường trực always-on), [COVERAGE.md](COVERAGE.md) (ma trận kiểm chứng), [ARCHITECTURE.md](ARCHITECTURE.md) (sơ đồ kiến trúc), [CHEATSHEET.md](CHEATSHEET.md) (hỏi đáp), [DEMO-GUIDE.md](DEMO-GUIDE.md) (phiên bản dài 18 phút chuyên sâu Data Engineering/MLOps), [runbook OCI](../../runbooks/deploy-oci.md).
 
 ---
 
 ## 1. Checklist chuẩn bị trước giờ quay (Prerequisites)
 
-- [ ] **VM OCI đang chạy** (`161-118-219-146.sslip.io`), TLS hợp lệ, đã bật `ENABLE_MLOPS=true` và profile demo (`scripts/oci/demo.sh up`) nếu muốn chỉ nhanh Airflow/Grafana/MLflow.
-- [ ] **RAM trống ≥ 15 GiB** trên VM trước khi bật profile `demo` (`free -h`).
+- [ ] **VM OCI đang chạy thường trực (Always-On)** (`161-118-219-146.sslip.io`), TLS hợp lệ, cả `ENABLE_MLOPS=true` và `ENABLE_DEMO=true` đều đã bật sẵn trong `.env` (xem [MLOPS-ENABLE.md](MLOPS-ENABLE.md); **không** cần chạy `demo.sh up` trước khi quay).
 - [ ] **Phiên OCI Bastion SSH** đang mở sẵn tới user `lgops` (không mở cổng SSH công khai).
 - [ ] **Lấy mật khẩu trước ở cửa sổ ẩn (KHÔNG mở trên màn hình quay):**
   - Tài khoản ứng dụng (`advisor@learnguard.vn`, `admin@learnguard.vn`): đọc từ `/opt/learnguard/deploy/digitalocean/.app-accounts` (quyền `0600`) **trước khi bắt đầu quay**.
   - Mật khẩu Basic Auth MLOps (`/grafana/`, `/mlflow/`, `/airflow/`, `/kafka/`): đọc từ `/opt/learnguard/deploy/digitalocean/.mlops-credentials` (quyền `0600`) **trước khi quay**.
 - [ ] **Quyết định về khóa LLM cho Bước 2.2 (làm trước khi quay, ngoài màn hình):** nếu `LLM_API_KEY` còn trống, nút tạo brief chỉ trả `unavailable` (không có nội dung tóm tắt), nên luồng bình thường sẽ kém thuyết phục. Muốn brief có nội dung thật, đặt khóa nhà cung cấp qua kênh an toàn trên VM bằng `scripts/oci/set-secret.sh LLM_API_KEY` (xem [runbook OCI](../../runbooks/deploy-oci.md), mục 4 phần One-time setup), rồi tạo lại container `api`. Khi đó Bước 3.2 (`llm-fail on|off`) vẫn cho thấy `fallback_review` và `off` khôi phục đúng khóa thật.
-- [ ] **Chạy trước lệnh chuẩn bị sinh viên mẫu và kiểm tra sức khỏe:**
+- [ ] **Chạy kiểm tra tổng thể Go/No-Go và chuẩn bị sinh viên mẫu:**
   ```bash
+  /opt/learnguard/repo/scripts/oci/demo.sh doctor
   /opt/learnguard/repo/scripts/oci/demo.sh health
   /opt/learnguard/repo/scripts/oci/demo.sh journey-prep
   ```
-  Lưu lại 3 URL sinh viên mẫu (`high_risk_scored`, `manual_review`, `insufficient_data`) vào thanh bookmark hoặc tab trình duyệt.
+  Xác nhận `demo.sh doctor` trả `Doctor result: PASS` (mã thoát `0`) và lưu lại 3 URL sinh viên mẫu (`high_risk_scored`, `manual_review`, `insufficient_data`) vào thanh bookmark hoặc tab trình duyệt.
 - [ ] **Các tab trình duyệt mở sẵn (cỡ chữ 110–125%, ẩn thanh bookmark cá nhân):**
   1. Tab 1: `https://161-118-219-146.sslip.io/login` (hoặc đã đăng nhập `advisor@learnguard.vn` nếu muốn tiết kiệm thời gian; nhớ giới hạn 5 lần đăng nhập/phút của Nginx).
   2. Tab 2: URL sinh viên `manual_review` từ `journey-prep`.
   3. Tab 3: URL sinh viên `insufficient_data` từ `journey-prep`.
-  4. Tab 4 (tuỳ chọn/cửa sổ ẩn danh): đăng nhập sẵn `admin@learnguard.vn` tại `/evaluations` và `/audit`.
-  5. Tab 5: Grafana (`https://161-118-219-146.sslip.io/grafana/`) và Airflow (`https://161-118-219-146.sslip.io/airflow/`) đã đăng nhập sẵn.
+  4. Tab 4 (cửa sổ ẩn danh): đăng nhập sẵn `admin@learnguard.vn` tại `/evaluations` và `/audit`.
+  5. Tab 5: Airflow (`https://161-118-219-146.sslip.io/airflow/`), Grafana (`https://161-118-219-146.sslip.io/grafana/`) và MLflow (`https://161-118-219-146.sslip.io/mlflow/`) đã đăng nhập sẵn (Basic Auth + tài khoản quản trị).
 - [ ] **Cửa sổ Terminal quay hình (chỉ 1 cửa sổ gọn, font lớn 16–18pt):** đã SSH vào `lgops@vm`, đứng sẵn tại `/opt/learnguard/repo`, màn hình sạch (`clear`), không còn lịch sử lệnh nhạy cảm.
 
 ---
@@ -110,12 +110,17 @@ Tài liệu liên quan: [COVERAGE.md](COVERAGE.md) (ma trận kiểm chứng), [
 - **Bằng chứng cần chỉ rõ:** Khung cảnh báo đỏ `Brief dự phòng — LLM không khả dụng` và mục **Hạn chế** nêu đúng `llm_error`.
 - **Phương án dự phòng:** Nếu UI đang cache trạng thái cũ, bấm **Tạo lại brief (version + 1)** một lần nữa để thấy `version` tăng và khung cảnh báo đỏ xuất hiện; nhớ luôn chạy `llm-fail off` sau đó.
 
-#### Bước 3.3 (04:50 – 05:15) · Cổng kiểm soát dữ liệu & mô hình (Data/Model Gates)
-- **Lời thoại 1 câu:** *"Ở tầng pipeline ML, dữ liệu bẩn bị cách ly vào DLQ/quarantine và mô hình challenger kém chất lượng bị cổng đánh giá chặn không cho thay thế champion."*
-- **Thao tác / Lệnh:** Mở nhanh Tab 5 (Airflow Graph hoặc MLflow/Grafana từ lần chạy thử `corrupted_feed_quarantine` / `rejected_challenger_guard`).
-- **Kết quả kỳ vọng trên màn hình:** Thấy nhánh `quarantine` hoặc kết quả `rejected` giữ nguyên champion đang phục vụ.
-- **Bằng chứng cần chỉ rõ:** Sơ đồ nhánh DAG trong Airflow hoặc metric trên Grafana (`LGDriftHigh`, `LGChallengerRejected`).
-- **Phương án dự phòng:** Nếu profile `demo` không bật để tiết kiệm RAM, mở [ARCHITECTURE.md](ARCHITECTURE.md) phần sơ đồ pipeline hoặc ảnh chụp từ lượt diễn tập (nói rõ là bằng chứng từ lượt chạy thử).
+#### Bước 3.3 (04:50 – 05:15) · Cổng kiểm soát dữ liệu & mô hình (Data/Model Gates) trên stack Always-On
+- **Lời thoại 1 câu:** *"Ở tầng pipeline ML luôn chạy, lịch xoay vòng 6 giờ liên tục cập nhật dữ liệu mới trên Airflow/MLflow/Grafana, và tôi kích hoạt trực tiếp một lượt dữ liệu lỗi để chứng minh cổng cách ly hoạt động theo thời gian thực."*
+- **Thao tác / Lệnh:**
+  1. Mở Tab 5 (Airflow `learnguard_drift_retrain` / `learnguard_demo_scheduler` -> chuyển nhanh sang MLflow `learnguard-demo` và Grafana) để chỉ các lượt chạy định kỳ mới nhất (`sched-*`, bao gồm nhánh `quarantine` và `rejected`).
+  2. Chuyển sang Terminal và kích hoạt 1 lượt mới trực tiếp (chạy nhanh nhất vì dừng ở `data_contract_gate` -> `quarantine`):
+     ```bash
+     scripts/oci/demo.sh scenario corrupted_feed_quarantine
+     ```
+- **Kết quả kỳ vọng trên màn hình:** Terminal in `Scheduled corrupted_feed_quarantine id=...` và `Stream replay sent`; trên Tab 5 Airflow xuất hiện ngay run mới đang đi qua `stream_ingest_sensor` -> `data_contract_gate` -> `quarantine`, đồng thời champion đang phục vụ giữ nguyên.
+- **Bằng chứng cần chỉ rõ:** Lịch sử các lượt chạy định kỳ `sched-*` mới nhất trên Airflow/Grafana/MLflow cộng với run ID mới vừa kích hoạt trực tiếp.
+- **Phương án dự phòng:** Nếu run vừa kích hoạt còn ở bước `stream_ingest_sensor` khi chạm mốc 05:15, chỉ rõ run ID đang chạy trong Airflow Grid rồi chuyển sang Phần 4 đúng giờ.
 
 ---
 
@@ -124,7 +129,7 @@ Tài liệu liên quan: [COVERAGE.md](COVERAGE.md) (ma trận kiểm chứng), [
 #### Bước 4.1 (05:15 – 06:00) · Gây lỗi có kiểm soát `lg-api`, phát hiện sự cố và phục hồi
 - **Lời thoại 1 câu:** *"Bây giờ tôi mô phỏng sự cố dừng container API bằng lệnh có chốt bảo vệ `--yes`, quan sát cách hệ thống phát hiện và khôi phục mà không mất dữ liệu."*
 - **Thao tác / Lệnh:**
-  1. Thử chạy không có `--yes` để chứng minh chốt an toàn (tuỳ chọn, 5 giây):
+  1. Chạy nhanh không có `--yes` (5 giây) để chứng minh chốt an toàn từ chối:
      ```bash
      scripts/oci/demo.sh fault api
      ```
@@ -187,32 +192,29 @@ Chạy 1 lượt nháp trọn vẹn (đo thời gian bằng đồng hồ bấm g
 
 | Hạng mục kiểm tra | Tiêu chí GO | Nếu NO-GO |
 | --- | --- | --- |
+| `scripts/oci/demo.sh doctor` | Thoát mã `0`, `Doctor result: PASS` (đủ cờ `ENABLE_MLOPS=true`/`ENABLE_DEMO=true`, 13 khóa `.env`, RAM/disk đủ, toàn bộ 19 container khỏe, 4 route UI trả `401`, Prometheus rule & Alertmanager OK, active champion đọc được) | Xem dòng `[FAIL]` trong đầu ra `doctor` và xử lý theo [MLOPS-ENABLE.md](MLOPS-ENABLE.md) trước khi quay. |
 | `scripts/oci/demo.sh health` | 3 container lõi `running/healthy`, `/healthz` 200, `/api/health` 200 (`db=reachable`), `/api/predictions` 200, `Overall: HEALTHY`, **không** có dòng `LLM fault override: ACTIVE` | Chạy `demo.sh llm-fail off` và `demo.sh recover`, kiểm tra lại. |
 | `scripts/oci/demo.sh journey-prep` | In đủ 3 URL (`high_risk_scored`, `manual_review`, `insufficient_data`) và không in mật khẩu/JWT | Kiểm tra `.app-accounts` và dữ liệu DB trước khi quay. |
 | Lượt thử `llm-fail on` -> UI -> `llm-fail off` | Brief trả về khung đỏ `Brief dự phòng — LLM không khả dụng` trong < 5 giây, sau `off` trở lại bình thường | Không quay phần LLM lỗi cho tới khi kiểm tra log `lg-api`. |
-| Lượt thử `fault api --yes` -> `health` -> `recover` | `health` báo `DEGRADED`, sau `recover` quay lại `HEALTHY` trong < 30 giây | Kiểm tra RAM/disk trên VM (`free -h`, `df -h`). |
-| Tổng thời lượng nháp | **7 phút 00 giây – 7 phút 45 giây** (dư ≥ 15 giây dự phòng) | Cắt bớt thời gian cuộn trang hoặc bỏ bước thử `fault api` không `--yes`. |
+| Lượt thử `fault api --crash --yes` -> `health` | `health` báo `DEGRADED` rồi tự về `HEALTHY` trong < 30 giây nhờ `restart: unless-stopped` | Kiểm tra RAM/disk trên VM (`free -h`, `df -h`). |
+| Tổng thời lượng nháp | **7 phút 00 giây – 7 phút 45 giây** (dư ≥ 15 giây dự phòng) | Cắt bớt thời gian cuộn trang hoặc rút gọn phần liệt kê giới hạn ở Bước 5.1. |
 
 ---
 
 ## 4. Reset sạch giữa các lượt quay (Between Takes)
 
-Sau mỗi lượt quay hỏng hoặc trước khi quay lại từ đầu, chạy đúng thứ tự:
+Sau mỗi lượt quay hỏng hoặc trước khi quay lại từ đầu, chạy đúng thứ tự (stack MLOps + demo vẫn luôn chạy, không cần `down`/`up`):
 
 ```bash
 scripts/oci/demo.sh llm-fail off
 scripts/oci/demo.sh recover
+scripts/oci/demo.sh doctor
 scripts/oci/demo.sh health
 ```
 
-Nếu có chạy thêm scenario Data Engineering (`gradual_covariate_drift`, `corrupted_feed_quarantine`, ...), dọn thêm dữ liệu demo bằng:
+Chỉ khi muốn xóa sạch toàn bộ dữ liệu demo cũ giữa các buổi lớn mới chạy bảo trì `demo.sh reset all` rồi `demo.sh up` (xem [MLOPS-ENABLE.md](MLOPS-ENABLE.md)).
 
-```bash
-scripts/oci/demo.sh reset all
-scripts/oci/demo.sh up
-```
-
-Xác nhận `demo.sh health` trả `Overall: HEALTHY` và **không** còn `LLM fault override: ACTIVE` rồi mới quay take tiếp theo.
+Xác nhận `demo.sh doctor` trả `Doctor result: PASS`, `demo.sh health` trả `Overall: HEALTHY` và **không** còn `LLM fault override: ACTIVE` rồi mới quay take tiếp theo.
 
 ---
 
@@ -220,8 +222,8 @@ Xác nhận `demo.sh health` trả `Overall: HEALTHY` và **không** còn `LLM f
 
 | Rủi ro | Cách phòng tránh |
 | --- | --- |
-| **Lộ mật khẩu, `.env`, `.app-accounts` hoặc JWT trên video** | Không bao giờ `cat` file bí mật trong cửa sổ quay. `demo.sh journey-prep` và `demo.sh health` được thiết kế không bao giờ in mật khẩu hay token. |
-| **Dừng nhầm cơ sở dữ liệu (`fault db`) khi chưa diễn tập** | **Không dùng `fault db` trong lúc quay chính thức** trừ khi đã diễn tập kỹ — dừng PostgreSQL làm đứt kết nối toàn bộ API và mất thời gian khởi động lại lâu hơn. Luôn ưu tiên `fault api --yes`. |
+| **Lộ mật khẩu, `.env`, `.app-accounts` hoặc JWT trên video** | Không bao giờ `cat` file bí mật trong cửa sổ quay. `demo.sh doctor`, `journey-prep` và `health` được thiết kế không bao giờ in mật khẩu hay token. |
+| **Dừng nhầm cơ sở dữ liệu (`fault db`) khi chưa diễn tập** | **Không dùng `fault db` trong lúc quay chính thức** trừ khi đã diễn tập kỹ — dừng PostgreSQL làm đứt kết nối toàn bộ API và mất thời gian khởi động lại lâu hơn. Luôn ưu tiên `fault api --crash --yes`. |
 | **Quên tắt `llm-fail on` sau lượt quay** | Luôn chạy `demo.sh llm-fail off` ngay cuối Bước 3.2 và kiểm tra `demo.sh health` (cảnh báo `LLM fault override: ACTIVE` sẽ hiện nếu quên tắt). |
-| **Dính giới hạn đăng nhập Nginx (`429 Too Many Requests`)** | Nginx giới hạn `5 req/phút` (+ burst 5) tại `/api/auth/login`. Đăng nhập sẵn trước khi bấm quay và hạn chế đăng xuất/đăng nhập liên tục giữa các take. |
-| **Thiếu RAM khi bật đồng thời profile `demo` và quay màn hình** | Kiểm tra `free -h` ≥ 15 GiB trước `demo.sh up`. Nếu chỉ quay 8 phút tập trung sản phẩm + fault/recover, có thể giữ tắt profile `demo` và dùng ảnh/log từ lượt diễn tập cho Bước 3.3. |
+| **Dính giới hạn đăng nhập Nginx (`429 Too Many Requests`)** | Nginx giới hạn `5 req/phút` (+ burst 5) tại `/api/auth/login` và `10 req/giây` (+ burst 30) trên 4 UI MLOps/demo. Đăng nhập sẵn trước khi bấm quay và hạn chế đăng xuất/đăng nhập liên tục giữa các take. |
+| **Lượt chạy định kỳ 6 giờ trùng đúng lúc bấm quay** | Chạy `demo.sh doctor` để xem thời điểm lượt định kỳ gần nhất; nếu sắp tới giờ chạy hoặc muốn giữ tải CPU yên tĩnh trong 8 phút quay, tạm dừng lịch bằng `docker exec lg-airflow-scheduler airflow variables set demo_schedule_enabled false` rồi bật lại `true` sau khi quay xong. |

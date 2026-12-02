@@ -22,7 +22,7 @@ flowchart LR
   VM --> APP["Nginx, React, API, PostgreSQL"]
 ```
 
-Profile `demo` bật Kafka và Airflow khi cần. Profile `mlops` cung cấp dịch vụ quan sát. CD dùng OCI Run Command với OCI API và agent trên VM. Terraform dùng danh tính riêng để quản lý compute, network và storage. IAM, budget và quota do operator đồng bộ.
+Khi đặt `ENABLE_MLOPS=true` và `ENABLE_DEMO=true` trong `.env`, cả profile `mlops` (quan sát, MLflow, Prometheus, Alertmanager, Grafana) và profile `demo` (Kafka, Airflow 3.4.0, lịch xoay vòng 6 giờ `learnguard_demo_scheduler`) chạy **thường trực** trên VM, tự duy trì qua mọi lần deploy và tự khởi động lại sau reboot (xem [MLOPS-ENABLE.md](MLOPS-ENABLE.md)). CD dùng OCI Run Command với OCI API và agent trên VM. Terraform dùng danh tính riêng để quản lý compute, network và storage. IAM, budget và quota do operator đồng bộ.
 
 ## Streaming, kiểm tra dữ liệu và vòng lặp mô hình
 

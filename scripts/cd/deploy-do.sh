@@ -167,20 +167,34 @@ if [[ "${ENABLE_TLS_ARG}" == "true" || "${ENABLE_TLS:-false}" == "true" ]]; then
   fi
 fi
 
+env_flag_true() {
+  local key="$1" file="$2"
+  awk -v k="${key}" '
+    index($0, k "=") == 1 {
+      value = substr($0, length(k) + 2)
+      sub(/[[:space:]]+$/, "", value)
+      enabled = (value == "true" || value == "\"true\"" || value == "\047true\047")
+      exit
+    }
+    END { exit !enabled }
+  ' "${file}"
+}
+
 # The OCI wrapper applies HTTPS separately after the application's HTTP smoke test.
 MLOPS_SERVICES=(mlflow ml-exporter prometheus alertmanager grafana node-exporter cadvisor)
 MLOPS_ENABLED=false
-if awk -v k=ENABLE_MLOPS '
-  index($0, k "=") == 1 {
-    value = substr($0, length(k) + 2)
-    sub(/[[:space:]]+$/, "", value)
-    enabled = (value == "true" || value == "\"true\"" || value == "\047true\047")
-    exit
-  }
-  END { exit !enabled }
-' "${ENV_FILE}"; then
+DEMO_ENABLED=false
+if env_flag_true ENABLE_DEMO "${ENV_FILE}"; then
+  DEMO_ENABLED=true
   MLOPS_ENABLED=true
+elif env_flag_true ENABLE_MLOPS "${ENV_FILE}"; then
+  MLOPS_ENABLED=true
+fi
+if [[ "${MLOPS_ENABLED}" == "true" ]]; then
   COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.mlops.yml" --profile mlops)
+fi
+if [[ "${DEMO_ENABLED}" == "true" ]]; then
+  COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.demo-stream.yml" -f "${COMPOSE_DIR}/docker-compose.demo-airflow.yml" --profile demo)
 fi
 
 # -----------------------------------------------------------------------------
@@ -395,11 +409,60 @@ EOF
   log "Recorded the deployed images as the last known-good release."
 fi
 
+wait_containers_healthy() {
+  local timeout_secs="$1"
+  shift
+  local containers=("$@")
+  local deadline=$(( SECONDS + timeout_secs ))
+  local c state all_ok
+  while (( SECONDS <= deadline )); do
+    all_ok=true
+    for c in "${containers[@]}"; do
+      state="$(docker inspect --format='{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' "${c}" 2>/dev/null || echo "missing")"
+      if [[ "${state}" != "running/healthy" && "${state}" != "running" ]]; then
+        all_ok=false
+        break
+      fi
+    done
+    if [[ "${all_ok}" == "true" ]]; then
+      return 0
+    fi
+    sleep 3
+  done
+  log "ERROR: Containers did not become healthy within ${timeout_secs}s:"
+  for c in "${containers[@]}"; do
+    state="$(docker inspect --format='{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' "${c}" 2>/dev/null || echo "missing")"
+    log "  ${c}: ${state}"
+  done
+  return 1
+}
+
 if [[ "${MLOPS_ENABLED}" == "true" ]]; then
   if [[ "${DRY_RUN}" == "true" ]]; then
     log "[DRY-RUN] Would start MLOps services: ${MLOPS_SERVICES[*]}"
   else
+    log "Ensuring always-on MLOps services are running..."
     "${COMPOSE_CMD[@]}" up -d "${MLOPS_SERVICES[@]}"
+    wait_containers_healthy 120 lg-mlflow lg-ml-exporter lg-prometheus lg-alertmanager lg-grafana lg-node-exporter lg-cadvisor \
+      || { log "ERROR: MLOps stack health gate failed (core production app remains live and healthy)."; exit 1; }
+  fi
+fi
+
+if [[ "${DEMO_ENABLED}" == "true" ]]; then
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    log "[DRY-RUN] Would ensure always-on demo profile (Kafka + Airflow) is running via scripts/oci/demo.sh up"
+  else
+    log "Ensuring always-on demo services (Kafka + Airflow) are running..."
+    DEMO_SCRIPT="${PLATFORM_ROOT}/scripts/oci/demo.sh"
+    if [[ ! -x "${DEMO_SCRIPT}" ]]; then
+      log "ERROR: ENABLE_DEMO=true but ${DEMO_SCRIPT} is missing or not executable."
+      exit 1
+    fi
+    "${DEMO_SCRIPT}" up \
+      || { log "ERROR: Demo stack bring-up failed (core production app remains live and healthy)."; exit 1; }
+    wait_containers_healthy 240 lg-kafka lg-kafka-ui lg-stream-producer lg-stream-consumer \
+      lg-airflow-db lg-airflow-apiserver lg-airflow-scheduler lg-airflow-dag-processor lg-docker-socket-proxy \
+      || { log "ERROR: Demo stack health gate failed (core production app remains live and healthy)."; exit 1; }
   fi
 fi
 
