@@ -1,0 +1,86 @@
+# Runbook: ML incidents handled by GitHub Actions
+
+Owner: MLOps. Last reviewed: 2026-12-04. Workflow: `.github/workflows/ml-incident.yml`. VM script: `scripts/oci/ml-incident-vm.sh`.
+
+## Prerequisites (one-time, repository admin)
+
+- GitHub environment `incident-ops`: no required reviewers, deployments restricted to `main`, with secrets `OCI_CI_USER_OCID`, `OCI_CI_FINGERPRINT`, `OCI_CI_PRIVATE_KEY`, `OCI_TENANCY_OCID` and variable `OCI_REGION`. `scripts/oci/setup-github.sh` creates only `production`.
+- GitHub environment `production` with required reviewers. It is the approval gate.
+- The release containing the VM script is deployed (the VM runs the last deployed commit).
+
+## Alert delivery token (`alert-relay`)
+
+Alertmanager posts incident alerts to `alert-relay` on the VM, which sends the `repository_dispatch` event. It needs two keys in the VM `.env`:
+
+| Key | Value |
+| --- | --- |
+| `GITHUB_DISPATCH_TOKEN` | Token allowed to create `repository_dispatch` events on this repository only (fine-grained token, `Contents: read and write`), with an expiry date |
+| `GITHUB_DISPATCH_REPO` | `owner/name` |
+
+Set each one on the VM from your own terminal session, reading from standard input so the value never reaches shell history, a command line, git, logs or Run Command text:
+
+```bash
+bash /opt/learnguard/scripts/oci/set-secret.sh GITHUB_DISPATCH_TOKEN < token-file
+bash /opt/learnguard/scripts/oci/set-secret.sh GITHUB_DISPATCH_REPO <<< 'owner/name'
+```
+
+Delete `token-file` afterwards, then redeploy so `alert-relay` is recreated. When either key is empty the relay only logs and counts events, and the 15 minute poll is the only delivery path. To rotate, set the new token, redeploy, then revoke the old one. To disable delivery, set the token to empty and redeploy.
+
+## Triggers
+
+| Trigger | Use |
+| --- | --- |
+| `repository_dispatch` `ml_incident` | Alert delivery. Payload: `kind`, `severity`, `alertname`, `scope`, `run_id`, `fingerprint`, `status` |
+| Schedule, every 15 minutes | Pull fallback: asks Alertmanager for firing alerts and dispatches those without an active run or a run in the last 6 hours. Skipped when OCI secrets are absent |
+| Manual run | Choose `kind` and `scope`; leave `scenario` as `none` |
+| Manual run with a `scenario` | Replays a demo scenario (`demo.sh scenario`, simulated data, demo scope). No incident handling |
+
+```bash
+gh workflow run ml-incident.yml --ref main -f kind=data_drift -f scope=prod
+gh workflow run ml-incident.yml --ref main -f scenario=gradual_covariate_drift
+```
+
+## Stages and decisions
+
+triage, diagnose, remediate, verify, rollback (only when needed), record.
+
+| Kind | prod | demo | Approval (prod) |
+| --- | --- | --- | --- |
+| `data_drift` with labels and retraining recommended | `retrain` (`run-ml.sh --mode auto`) | `hold` | yes |
+| `data_drift` otherwise | `monitor` (`--mode detect-only`), champion kept | `hold` | no |
+| `data_quarantine`, `gate_rejected` | `hold` | `hold` | no |
+| `llm_degraded` with the demo fault override present | `restore_llm` (`demo.sh llm-fail off`) | same | yes (both scopes) |
+| `llm_degraded` otherwise | `hold` (diagnosis only) | `hold` | no |
+| `uncertainty_spike` | `monitor` | `hold` | no |
+| `service_down` | `recover` (`demo.sh recover`) | `demo_up` (`demo.sh up`) | yes |
+
+`hold` changes nothing: investigate with the diagnosis artifact. There is one API container, so alerts report `llm_degraded` as `scope=prod` even for the demo fault, and `restore_llm` always needs approval. A `run_id` of `none` is replaced by `gh-<workflow run id>`. The poll fallback does not carry the alert `run_id`; diagnosis then uses the newest report. Demo retraining is done by the demo Airflow DAG; use a scenario replay.
+
+## Expected output
+
+Every job writes a table to the run summary and uploads its JSON result and Run Command transcript as an artifact. Each Run Command can take 3 to 4 minutes to be picked up. The VM appends one line per incident to `${LG_DATA_ROOT}/incidents/incidents.jsonl`.
+
+Conclusions: `success`, `monitored`, `rejected` (challenger refused by the gates, champion kept), `resolved`, `failure`, `rolled_back`, `rollback_failed`.
+
+## Verification and rollback
+
+Verify checks that remediation was recorded, the champion pointer is readable and `demo.sh health` is `HEALTHY`, plus checks specific to the kind. Rollback runs only when verification fails after a retrain changed the champion: `ml-worker --mode rollback --target-release-id <previous>`, with a second `production` approval.
+
+Manual check on the VM, as `lgops`:
+
+```bash
+bash /opt/learnguard/scripts/oci/ml-incident-vm.sh diagnose data_drift prod
+bash /opt/learnguard/scripts/oci/ml-incident-vm.sh verify data_drift prod
+```
+
+## Failures
+
+| Symptom | Action |
+| --- | --- |
+| Approval rejected or expired | Nothing changed; the run is recorded as `failure` |
+| Exit 75 | A deployment or ML run holds a lock; rerun later |
+| Exit 3 | The plan changed to a production change after diagnosis; start a new run |
+| No JSON result from the VM | Check that the instance is running and the Run Command plugin is active; read the uploaded transcript |
+| `rollback_failed` | Follow `runbooks/drift-and-retraining-runbook.md` and restore the champion by hand |
+
+Known gap: the weekly ML timer defined in `infra/oci` cloud-init does not take `/opt/learnguard/.ml.lock`, so it can overlap an incident retrain or rollback.
