@@ -95,7 +95,7 @@ def airflow(args):
     elif args[:2] == ["variables", "set"]:
         save("schedule", args[3])
     else:
-        raise SystemExit(f"unexpected airflow call: {args}")
+        raise ValueError(f"unexpected airflow call: {args}")
 
 
 def finish(run_id):
@@ -158,9 +158,9 @@ def main(args):
         from deploy.ml import retrain_pipeline
 
         code, _ = retrain_pipeline.run_continual_pipeline(ARTIFACTS, ARTIFACTS, mode="rollback")
-        raise SystemExit(code)
+        assert code == 0, code
     else:
-        raise SystemExit(f"unexpected docker call: {args}")
+        raise ValueError(f"unexpected docker call: {args}")
 
 
 if __name__ == "__main__":
