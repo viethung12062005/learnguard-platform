@@ -1,5 +1,6 @@
 """The champion pointer may only move after the new champion has scored successfully."""
 
+import json
 import os
 import sys
 import tempfile
@@ -85,6 +86,30 @@ class PromotionPointerTest(unittest.TestCase):
         ):
             self.run_pipeline("rollback-fails", mode="rollback")
         self.assertEqual(self.pointer(), before)
+
+    def test_rollback_restores_the_previous_champion_once_and_records_lineage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary) / "artifacts"
+            self.assertEqual(self.run_pipeline("first", artifacts=artifacts)[0], 0)
+            self.assertEqual(self.run_pipeline("second", artifacts=artifacts, mode="force-retrain")[0], 0)
+
+            code, report = self.run_pipeline("undo", artifacts=artifacts, mode="rollback")
+            self.assertEqual((code, report.outcome), (0, "ROLLED_BACK_RELEASE"), report.details)
+            self.assertEqual(report.active_release_id, "release-first")
+            record = json.loads((artifacts / "pipeline-runs" / "last_run.json").read_text())
+            self.assertEqual(record["champion_release_id"], "release-first")
+            self.assertEqual(record["rolled_back_from"], "release-second")
+            pointer = self.pipeline.get_active_release_pointer_path(artifacts)
+            rolled_back = pointer.read_bytes()
+
+            for run_id, target in (("again", None), ("named", "release-first")):
+                with self.subTest(target=target):
+                    code, report = self.run_pipeline(
+                        run_id, artifacts=artifacts, mode="rollback", target_release_id=target,
+                    )
+                    self.assertEqual((code, report.outcome), (0, "ROLLBACK_ALREADY_APPLIED"))
+                    self.assertEqual(report.active_release_id, "release-first")
+                    self.assertEqual(pointer.read_bytes(), rolled_back)
 
 
 if __name__ == "__main__":

@@ -204,6 +204,7 @@ _RUN_OUTCOMES = {
     "DETECT_ONLY_COMPLETED": "detect_only",
     "SCORED_WITH_CHAMPION": "skipped",
     "ROLLED_BACK_RELEASE": "skipped",
+    "ROLLBACK_ALREADY_APPLIED": "skipped",
     "REJECT_CHALLENGER_KEEP_CHAMPION": "rejected",
     "BOOTSTRAPPED_CHAMPION": "retrained",
     "PROMOTE_CHALLENGER": "retrained",
@@ -773,6 +774,23 @@ def rollback_active_release(
         )
 
     current_rel = pointer.get("current_release") or {}
+    # A retried rollback must not swap the champions back. Without a target, a champion
+    # that is itself the result of a rollback counts as done.
+    already_applied = (
+        current_rel.get("release_id") == target_release_id
+        if target_release_id
+        else bool(current_rel.get("rolled_back_from"))
+    )
+    if already_applied:
+        return 0, PipelineExecutionReport(
+            status="ok",
+            run_id=run_id,
+            mode="rollback",
+            outcome="ROLLBACK_ALREADY_APPLIED",
+            active_release_id=str(current_rel.get("release_id", "")),
+            previous_release_id=current_rel.get("rolled_back_from"),
+            details=f"Champion {current_rel.get('release_id')} is already active; nothing changed.",
+        )
     prev_rel = pointer.get("previous_release")
     history: list[dict[str, Any]] = (
         list(pointer["history"]) if isinstance(pointer.get("history"), list) else []
@@ -930,6 +948,9 @@ def run_continual_pipeline(
             current_release = pointer.get("current_release")
             if isinstance(current_release, dict):
                 record["champion_version"] = current_release.get("model_version")
+                if normalized_mode == "rollback":
+                    record["champion_release_id"] = current_release.get("release_id")
+                    record["rolled_back_from"] = current_release.get("rolled_back_from")
             if os.environ.get("MLFLOW_TRACKING_URI"):
                 record["mlflow_run_id"] = _publish_run_tracking(
                     artifacts, record, report, emitted, min_roc_auc, cutoff_day,
@@ -962,6 +983,7 @@ def _publish_run_tracking(
     return publish_tracking({
         "record": record,
         "params": {
+            **{key: record.get(key) for key in ("champion_release_id", "rolled_back_from")},
             "cutoff_day": cutoff_day,
             "snapshot_version": report.snapshot_version if report else emitted.snapshot_version,
             "split_definition": json.dumps(SPLIT_RULES, sort_keys=True),

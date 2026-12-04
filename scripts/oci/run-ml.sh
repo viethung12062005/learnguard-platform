@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the ML pipeline (drift -> retrain -> score -> evaluate) ON the VM as lgops, invoked through OCI Run Command.
-#   run-ml.sh --mode auto|detect-only|force-retrain
+#   run-ml.sh --mode auto|detect-only|force-retrain|rollback [--target-release-id ID (rollback only)]
 # Everything verbose goes to /var/log/learnguard/ml-<mode>-<ts>.log; stdout stays SHORT (Run Command truncates
 # output at ~1 KB, keeping the head), so we print only a final one-line summary.
 set -euo pipefail
@@ -8,18 +8,23 @@ set -euo pipefail
 MODE="auto"
 LG_BASE="${LG_BASE:-/opt/learnguard}"
 COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
-LOG_DIR="/var/log/learnguard"
+LOG_DIR="${LG_LOG_DIR:-/var/log/learnguard}"
+TARGET_RELEASE=""
 DATA_DIR="${LG_BASE}/data"
 OULAD_FILES=(assessments.csv courses.csv studentAssessment.csv studentInfo.csv studentRegistration.csv studentVle.csv vle.csv)
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
+    --target-release-id) TARGET_RELEASE="$2"; shift 2 ;;
     -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
-case "${MODE}" in auto|detect-only|force-retrain) ;; *) echo "invalid --mode: ${MODE}" >&2; exit 2 ;; esac
+case "${MODE}" in auto|detect-only|force-retrain|rollback) ;; *) echo "invalid --mode: ${MODE}" >&2; exit 2 ;; esac
+if [[ -n "${TARGET_RELEASE}" ]] && ! [[ "${MODE}" == rollback && "${TARGET_RELEASE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+  echo "invalid --target-release-id (rollback mode only)" >&2; exit 2
+fi
 
 mkdir -p "${LOG_DIR}"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -30,6 +35,7 @@ flock -n 9 || { echo "[run-ml] another ML run is in progress"; exit 75; }
 log() { printf '[run-ml] %s - %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "${LOG}" >&2; }
 fail() { log "FAILED: $*"; echo "[run-ml] FAILED mode=${MODE}: $* (log: ${LOG})"; exit 1; }
 
+[[ "${MODE}" != rollback ]] || OULAD_FILES=() # restoring a champion needs no dataset
 for f in "${OULAD_FILES[@]}"; do
   [[ -s "${DATA_DIR}/oulad/${f}" ]] || fail "missing dataset file ${DATA_DIR}/oulad/${f} (run scripts/oci/upload-oulad.sh first)"
 done
@@ -49,6 +55,25 @@ if awk -v k=ENABLE_MLOPS '
 ' .env; then
   COMPOSE+=(-f docker-compose.mlops.yml --profile mlops)
 fi
+
+# --- rollback: previous (or named) champion; lineage in pipeline-runs; safe to repeat ---
+if [[ "${MODE}" == rollback ]]; then
+  champion() {
+    python3 -c 'import sys,json;print((json.load(sys.stdin).get("current_release") or {}).get("release_id") or "?")' \
+      < "${DATA_DIR}/artifacts/model-releases/active_release.json" 2>/dev/null || echo "n/a"
+  }
+  BEFORE="$(champion)"
+  ROLLBACK=(--mode rollback)
+  [[ -z "${TARGET_RELEASE}" ]] || ROLLBACK+=(--target-release-id "${TARGET_RELEASE}")
+  log "rolling back from champion=${BEFORE} target=${TARGET_RELEASE:-previous} (log: ${LOG})"
+  "${COMPOSE[@]}" up -d postgres >>"${LOG}" 2>&1
+  RC=0
+  "${COMPOSE[@]}" --profile batch run --rm ml-worker "${ROLLBACK[@]}" >>"${LOG}" 2>&1 || RC=$?
+  [[ "${RC}" -eq 0 ]] || { tail -n 15 "${LOG}" >&2; fail "ml-worker exit code ${RC}"; }
+  echo "[run-ml] OK mode=rollback champion_before=${BEFORE} champion_after=$(champion) log=${LOG}"
+  exit 0
+fi
+
 log "starting postgres dependency + ml-worker mode=${MODE} (log: ${LOG})"
 "${COMPOSE[@]}" up -d postgres >>"${LOG}" 2>&1
 START="$(date +%s)"
