@@ -1,0 +1,32 @@
+# Default mode: no container receives the Docker socket, /var/run or the host root.
+# Skipped only by `up --with-docker-socket`.
+services:
+  # Stand-in for cAdvisor: serves container_last_seen written by a host process from `docker ps`.
+  cadvisor:
+    image: python:3.12.16-slim-bookworm
+    user: "10001:10001"
+    read_only: true
+    command: [python, -I, -B, /opt/local/metrics_server.py]
+    volumes: !override
+      - ../../scripts/local/services:/opt/local:ro
+      - ${LG_DATA_ROOT:?}/container-metrics:/metrics:ro
+    healthcheck:
+      test: [CMD, python, -I, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  node-exporter:
+    command: !override ["--path.rootfs=/"]
+    volumes: !override []
+
+  airflow-scheduler:
+    depends_on: !override
+      airflow-apiserver:
+        condition: service_healthy
+      mlflow-demo-registry:
+        condition: service_healthy
+    networks: !override [lg_airflow_net, lg_backend_net]
+
+  docker-socket-proxy:
+    profiles: !override [docker-socket]

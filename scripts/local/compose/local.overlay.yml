@@ -1,0 +1,109 @@
+# Local overrides for the mlops and demo overlays (WSL2/amd64, loopback ports, no real GitHub).
+
+# Airflow 3.4.0 does not strip *_CMD output, so the print in docker-compose.demo-airflow.yml yields
+# the database name "airflow\n". Same command without the newline.
+x-airflow-db-url: &airflow-db-url
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: >-
+    python -c "import os; from urllib.parse import quote;
+    print('postgresql+psycopg://airflow:' + quote(os.environ['LG_AIRFLOW_DB_PASSWORD'], safe='') + '@airflow-db:5432/airflow', end='')"
+
+services:
+  mlflow:
+    command: !override
+      - server
+      - --host=0.0.0.0
+      - --port=5000
+      - --workers=1
+      - --backend-store-uri=sqlite:////mlflow/mlflow.db
+      - --serve-artifacts
+      - --artifacts-destination=/mlflow/artifacts
+      - --static-prefix=/mlflow
+      - --allowed-hosts=mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1,127.0.0.1:5000,127.0.0.1:${MLFLOW_PORT:?},localhost:${MLFLOW_PORT}
+      - --cors-allowed-origins=http://127.0.0.1:${MLFLOW_PORT}
+    ports: ["127.0.0.1:${MLFLOW_PORT}:5000"]
+    networks: [lg_local_ui]
+
+  grafana:
+    environment:
+      GF_SERVER_ROOT_URL: http://127.0.0.1:${GRAFANA_PORT:?}/grafana/
+      GF_SECURITY_COOKIE_SECURE: "false"
+    ports: ["127.0.0.1:${GRAFANA_PORT}:3000"]
+    networks: [lg_local_ui]
+
+  prometheus:
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:?}:9090"]
+    networks: [lg_local_ui]
+
+  # No egress network for Alertmanager or the relay: GitHub cannot be reached from this stack.
+  alertmanager:
+    networks: !override [lg_backend_net, lg_incident_net]
+
+  alert-relay:
+    command: !override [python, -B, /opt/local/relay_stubbed.py]
+    environment:
+      GITHUB_DISPATCH_TOKEN: local-stub-token
+      GITHUB_DISPATCH_REPO: local/learnguard-stub
+      INCIDENT_COOLDOWN_SECONDS: "60"
+      LG_STUB_GITHUB_URL: http://github-stub:8080
+    volumes:
+      - ../../scripts/local/services:/opt/local:ro
+    depends_on: [github-stub]
+    networks: !override [lg_incident_net]
+
+  github-stub:
+    image: python:3.12.16-slim-bookworm
+    container_name: lg-github-stub
+    profiles: [mlops, demo]
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    command: [python, -I, -B, /opt/local/github_stub.py]
+    volumes:
+      - ../../scripts/local/services:/opt/local:ro
+    networks: [lg_incident_net]
+    mem_limit: 64m
+
+  kafka:
+    platform: linux/amd64
+  kafka-init:
+    platform: linux/amd64
+  kafka-ui:
+    platform: linux/amd64
+    ports: ["127.0.0.1:${KAFKA_UI_PORT:?}:8080"]
+  stream-storage-init:
+    platform: linux/amd64
+  stream-producer:
+    platform: linux/amd64
+  stream-consumer:
+    platform: linux/amd64
+  airflow-db:
+    platform: linux/amd64
+  airflow-init:
+    platform: linux/amd64
+    environment: *airflow-db-url
+  airflow-apiserver:
+    platform: linux/amd64
+    environment: *airflow-db-url
+    ports: ["127.0.0.1:${AIRFLOW_PORT:?}:8080"]
+  airflow-scheduler:
+    platform: linux/amd64
+    environment: *airflow-db-url
+    image: ${LG_AIRFLOW_IMAGE:?}
+  airflow-dag-processor:
+    platform: linux/amd64
+    environment: *airflow-db-url
+  mlflow-demo-registry:
+    platform: linux/amd64
+  docker-socket-proxy:
+    platform: linux/amd64
+
+networks:
+  lg_local_ui: {}
+
+volumes:
+  demo_kafka_data:
+    name: lg_local_demo_kafka_data
+  airflow_db_data:
+    name: lg_local_airflow_db_data
+  airflow_task_logs:
+    name: lg_local_airflow_task_logs
