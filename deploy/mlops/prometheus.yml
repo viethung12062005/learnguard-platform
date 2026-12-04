@@ -42,3 +42,7 @@ scrape_configs:
       - targets: ["ml-exporter:9108"]
         labels:
           instance: "mlflow:5000"
+
+  - job_name: alert-relay
+    static_configs:
+      - targets: ["alert-relay:9109"]
