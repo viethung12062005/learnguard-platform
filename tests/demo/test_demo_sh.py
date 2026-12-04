@@ -58,6 +58,9 @@ case "$cmd" in
     running="$(<"$state_dir/${container}.running")"
     health="$(<"$state_dir/${container}.health")"
     case "$fmt" in
+      *State.Pid*)
+        printf '%s\n' "${STUB_PID:-12345}"
+        ;;
       *State.Running*)
         printf '%s\n' "$running"
         ;;
@@ -232,9 +235,15 @@ class DemoShStubTests(unittest.TestCase):
 
         _write_executable(self.bin_dir / "docker", DOCKER_STUB)
         _write_executable(self.bin_dir / "curl", CURL_STUB)
+        _write_executable(
+            self.bin_dir / "sudo",
+            '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$STUB_SUDO_LOG"\n',
+        )
 
         self.docker_log = self.root / "docker.log"
         self.curl_log = self.root / "curl.log"
+        self.sudo_log = self.root / "sudo.log"
+        self.sudo_log.write_text("", encoding="utf-8")
         self.docker_log.write_text("", encoding="utf-8")
         self.curl_log.write_text("", encoding="utf-8")
 
@@ -258,14 +267,20 @@ class DemoShStubTests(unittest.TestCase):
         self.accounts_file.chmod(0o600)
 
         for container in ("lg-postgres", "lg-api", "lg-frontend"):
-            self._set_container(container, status="running", running="true", health="healthy")
+            self._set_container(
+                container, status="running", running="true", health="healthy"
+            )
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _set_container(self, name: str, *, status: str, running: str, health: str) -> None:
+    def _set_container(
+        self, name: str, *, status: str, running: str, health: str
+    ) -> None:
         (self.state_dir / f"{name}.status").write_text(f"{status}\n", encoding="utf-8")
-        (self.state_dir / f"{name}.running").write_text(f"{running}\n", encoding="utf-8")
+        (self.state_dir / f"{name}.running").write_text(
+            f"{running}\n", encoding="utf-8"
+        )
         (self.state_dir / f"{name}.health").write_text(f"{health}\n", encoding="utf-8")
 
     def _run_demo(
@@ -280,6 +295,7 @@ class DemoShStubTests(unittest.TestCase):
                 "LG_HEALTH_TIMEOUT": "3",
                 "STUB_DOCKER_LOG": str(self.docker_log),
                 "STUB_CURL_LOG": str(self.curl_log),
+                "STUB_SUDO_LOG": str(self.sudo_log),
                 "STUB_STATE_DIR": str(self.state_dir),
             }
         )
@@ -332,21 +348,46 @@ class DemoShStubTests(unittest.TestCase):
         refused = self._run_demo("fault", "api", "--crash")
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("REFUSED", refused.stdout)
-        self.assertIn("docker kill lg-api", refused.stdout)
-        self.assertEqual(self.docker_log.read_text(encoding="utf-8").strip(), "")
+        self.assertEqual(self.docker_log.read_text(encoding="utf-8"), "")
+        self.assertEqual(self.sudo_log.read_text(encoding="utf-8"), "")
 
         for args in (("--crash", "--yes"), ("--yes", "--crash")):
             self.docker_log.write_text("", encoding="utf-8")
+            self.sudo_log.write_text("", encoding="utf-8")
             res = self._run_demo("fault", "api", *args)
             self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
-            logged = self.docker_log.read_text(encoding="utf-8").strip()
-            self.assertEqual(logged, "docker kill lg-api")
+            logged = self.docker_log.read_text(encoding="utf-8")
+            self.assertNotIn("docker kill", logged)
+            self.assertNotIn("docker stop", logged)
+            self.assertEqual(
+                self.sudo_log.read_text(encoding="utf-8").splitlines(),
+                ["-n kill -9 12345"],
+            )
             self.assertIn("restart", res.stdout)
-            self.assertNotIn("will NOT auto-restart", res.stdout)
+            self.assertIn("demo.sh health", res.stdout)
+
+    def test_crash_rejects_invalid_pid_and_stopped_container(self) -> None:
+        for pid in ("invalid", "0", "1"):
+            with self.subTest(pid=pid):
+                res = self._run_demo(
+                    "fault", "api", "--crash", "--yes", extra_env={"STUB_PID": pid}
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(self.sudo_log.read_text(encoding="utf-8"), "")
+        self._set_container(
+            "lg-api", status="exited", running="false", health="unhealthy"
+        )
+        res = self._run_demo("fault", "api", "--crash", "--yes")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.sudo_log.read_text(encoding="utf-8"), "")
 
     def test_recover_starts_stopped_containers_in_order(self) -> None:
-        self._set_container("lg-postgres", status="exited", running="false", health="unhealthy")
-        self._set_container("lg-api", status="exited", running="false", health="unhealthy")
+        self._set_container(
+            "lg-postgres", status="exited", running="false", health="unhealthy"
+        )
+        self._set_container(
+            "lg-api", status="exited", running="false", health="unhealthy"
+        )
 
         res = self._run_demo("recover")
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
@@ -357,7 +398,9 @@ class DemoShStubTests(unittest.TestCase):
             for line in self.docker_log.read_text(encoding="utf-8").splitlines()
             if line.startswith("docker start ")
         ]
-        self.assertEqual(start_lines, ["docker start lg-postgres", "docker start lg-api"])
+        self.assertEqual(
+            start_lines, ["docker start lg-postgres", "docker start lg-api"]
+        )
 
     def test_llm_fail_on_off_and_idempotency(self) -> None:
         override = self.live_dir / "docker-compose.demo-llm-fail.yml"
@@ -397,14 +440,28 @@ class DemoShStubTests(unittest.TestCase):
     def test_journey_prep_prints_samples_without_leaking_secrets(self) -> None:
         res = self._run_demo("journey-prep")
         self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
-        self.assertIn("https://demo.example.invalid/predictions/DDD/2014B/aaaa1111bbbb2222", res.stdout)
-        self.assertIn("https://demo.example.invalid/predictions/BBB/2013J/cccc3333dddd4444", res.stdout)
-        self.assertIn("https://demo.example.invalid/predictions/CCC/2014B/eeee5555ffff6666", res.stdout)
+        self.assertIn(
+            "https://demo.example.invalid/predictions/DDD/2014B/aaaa1111bbbb2222",
+            res.stdout,
+        )
+        self.assertIn(
+            "https://demo.example.invalid/predictions/BBB/2013J/cccc3333dddd4444",
+            res.stdout,
+        )
+        self.assertIn(
+            "https://demo.example.invalid/predictions/CCC/2014B/eeee5555ffff6666",
+            res.stdout,
+        )
 
         all_logs = "\n".join(
             p.read_text(encoding="utf-8") for p in self.log_dir.glob("*.log")
         )
-        combined = res.stdout + res.stderr + all_logs + self.curl_log.read_text(encoding="utf-8")
+        combined = (
+            res.stdout
+            + res.stderr
+            + all_logs
+            + self.curl_log.read_text(encoding="utf-8")
+        )
         self.assertNotIn(self.advisor_password, combined)
         self.assertNotIn("stub-secret-jwt-token-value", combined)
 
@@ -419,7 +476,9 @@ class DemoShStubTests(unittest.TestCase):
         self.assertNotIn(self.advisor_password, res_ok.stdout)
         self.assertNotIn("stub-secret-jwt-token-value", res_ok.stdout)
 
-        self._set_container("lg-api", status="exited", running="false", health="unhealthy")
+        self._set_container(
+            "lg-api", status="exited", running="false", health="unhealthy"
+        )
         res_deg = self._run_demo(
             "health",
             extra_env={"STUB_API_HEALTH_CODE": "502", "STUB_LOGIN_CODE": "502"},

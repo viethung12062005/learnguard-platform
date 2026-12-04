@@ -133,7 +133,7 @@ Tài liệu liên quan: [MLOPS-ENABLE.md](MLOPS-ENABLE.md) (vận hành thườn
      ```bash
      scripts/oci/demo.sh fault api
      ```
-  2. **Luồng chính, mô phỏng sự cố thật (tự lành):** làm tiến trình API chết đột ngột (`docker kill`), hệ thống tự khởi động lại nhờ `restart: unless-stopped`:
+  2. **Luồng chính, mô phỏng sự cố thật (tự lành):** gửi SIGKILL tới tiến trình chính của API trên host, hệ thống tự khởi động lại nhờ `restart: unless-stopped`:
      ```bash
      scripts/oci/demo.sh fault api --crash --yes
      scripts/oci/demo.sh health      # chạy lại sau 2-3 giây: DEGRADED rồi tự về HEALTHY, không cần can thiệp
@@ -151,7 +151,7 @@ Tài liệu liên quan: [MLOPS-ENABLE.md](MLOPS-ENABLE.md) (vận hành thườn
   - `fault api` không có `--yes` bị từ chối (`REFUSED`).
   - Sau `fault api --yes`: `demo.sh health` báo `lg-api exited`, `/api/health HTTP 502`, `Overall: DEGRADED`, trong khi `/healthz` của Nginx vẫn HTTP 200 và `lg-postgres` vẫn `running/healthy`.
   - Sau `recover`: `lg-api` khởi động lại, chờ tới `healthy`, `demo.sh health` quay lại `Overall: HEALTHY` và UI tải lại bình thường.
-- **Bằng chứng cần chỉ rõ:** Sự chuyển đổi `HEALTHY` -> `DEGRADED` -> `HEALTHY`, dữ liệu trong PostgreSQL còn nguyên, và giải thích rõ: crash bất ngờ sẽ tự khởi động lại nhờ `restart: unless-stopped`, còn `docker stop` cố ý cần `demo.sh recover`; trên tầng giám sát, Prometheus đã có rule `LGContainerDown` (`deploy/mlops/alerts.yml`, độ trễ ~3,5 phút qua cAdvisor).
+- **Bằng chứng cần chỉ rõ:** Sự chuyển đổi `HEALTHY` -> `DEGRADED` -> `HEALTHY`, dữ liệu trong PostgreSQL còn nguyên, và giải thích rõ: crash bất ngờ sẽ tự khởi động lại nhờ `restart: unless-stopped`, còn `docker stop` và `docker kill` được Docker coi là dừng thủ công và cần `demo.sh recover`; trên tầng giám sát, Prometheus đã có rule `LGContainerDown` (`deploy/mlops/alerts.yml`, độ trễ ~3,5 phút qua cAdvisor).
 - **Phương án dự phòng:** Nếu `lg-api` mất hơn 15 giây để `healthy`, tiếp tục thuyết minh phần sự cố thực tế ở Bước 4.2 trong lúc `recover` đang chờ.
 
 #### Bước 4.2 (06:00 – 07:00) · Bài học từ sự cố triển khai thật của dự án (`28ae90a` -> PR `#16`)
