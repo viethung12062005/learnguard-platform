@@ -161,7 +161,10 @@ compose_tls() { docker compose-tls "$@"; }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   printf 'bootstrap %s\\n' "$*" >> "$STUB_LOG"
   if [[ "$2" == tls ]]; then
+    mkdir -p "$LG_BASE/certs"
+    printf new > "$LG_BASE/certs/fullchain.pem"
     [[ "${STUB_TLS_RC:-0}" == 0 ]] || exit "$STUB_TLS_RC"
+    printf new > "$LG_BASE/certs/privkey.pem"
     sed -i 's/^ENABLE_TLS=.*/ENABLE_TLS=true/' "$LG_BASE/deploy/digitalocean/.env"
   fi
 fi
@@ -227,7 +230,13 @@ class RunDeployRestoreTest(unittest.TestCase):
                 self.write_env(OLD, tls)
                 self.last_good.write_text(
                     f"LG_API_IMAGE={OLD}\nLG_FE_IMAGE={OLD}\nLG_ML_IMAGE={OLD}\n", encoding="utf-8")
+                certs = self.base / "certs"
+                certs.mkdir(exist_ok=True)
+                (certs / "fullchain.pem").write_text("old-cert", encoding="utf-8")
+                (certs / "privkey.pem").write_text("old-key", encoding="utf-8")
                 result = self.run_deploy(**{failure: "1"})
+                self.assertEqual((certs / "fullchain.pem").read_text(), "old-cert")
+                self.assertEqual((certs / "privkey.pem").read_text(), "old-key")
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 env_text = self.env_file.read_text(encoding="utf-8")
                 self.assertNotIn(NEW, env_text, self.log())
@@ -244,6 +253,8 @@ class RunDeployRestoreTest(unittest.TestCase):
                 self.write_env(PLACEHOLDER, "false")
                 result = self.run_deploy(**{failure: "1"})
                 self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertFalse((self.base / "certs/fullchain.pem").exists())
+                self.assertFalse((self.base / "certs/privkey.pem").exists())
                 self.assertIn("docker stop lg-frontend lg-api",
                               (self.tmp / "calls.log").read_text(encoding="utf-8"))
                 self.assertNotIn(NEW, self.env_file.read_text(encoding="utf-8"), self.log())
@@ -286,12 +297,16 @@ class ManualDeployGateTest(unittest.TestCase):
         ).stdout.strip()
 
     def release(self, digit: str) -> str:
-        image = {"image": f"ghcr.io/o/x@sha256:{digit * 64}"}
+        image = {"image": f"ghcr.io/o/x@sha256:{digit * 64}",
+                 "source_repo": "org/repo", "source_commit": "c" * 40}
         path = self.repo / "deploy" / "releases" / "prod.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({
             "schema": "release-manifest.v2",
             "components": {"api": image, "frontend": image, "ml_batch": image}}), encoding="utf-8")
+        (path.parent / "sources.yaml").write_text(yaml.safe_dump({"components": {
+            name: {"repo": "org/repo", "ref": "c" * 40} for name in ("api", "ml", "fe")
+        }}), encoding="utf-8")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", f"release {digit}")
         return self.git("rev-parse", "HEAD")
@@ -338,6 +353,17 @@ class ManualDeployGateTest(unittest.TestCase):
                 rc, output = self.resolve(**env)
                 self.assertNotEqual(rc, 0)
                 self.assertNotIn("api_image", output)
+
+    def test_manual_deploy_rejects_untested_source(self) -> None:
+        pins_path = self.repo / "deploy/releases/sources.yaml"
+        pins = yaml.safe_load(pins_path.read_text(encoding="utf-8"))
+        pins["components"]["api"]["ref"] = "d" * 40
+        pins_path.write_text(yaml.safe_dump(pins), encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "change tested pin")
+        rc, output = self.resolve(GITHUB_SHA=self.git("rev-parse", "HEAD"))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(output, "")
 
     def test_gated_release_call_passes_its_digests(self) -> None:
         image = f"ghcr.io/o/x@sha256:{'e' * 64}"

@@ -5,6 +5,7 @@ umask 077
 usage() {
   cat <<'EOF'
 Usage: demo.sh <command> [args]
+  init-db      Initialize the demo database (production approval required)
   up           Idempotent ensure-running for the always-on MLOps + demo stack
   down         Stop demo stack (maintenance only; ENABLE_DEMO=true restarts it on deploy)
   status       Show container states and last demo ML run
@@ -39,7 +40,7 @@ demo_case=""
 
 case "$action" in
   -h|--help) usage; exit 0 ;;
-  up|down|status|doctor|journey-prep|recover|health) [[ $# == 1 ]] || fail "$(usage)" ;;
+  up|init-db|down|status|doctor|journey-prep|recover|health) [[ $# == 1 ]] || fail "$(usage)" ;;
   reset)
     [[ $# -le 2 ]] || fail "$(usage)"
     run_id="${2-all}"
@@ -541,6 +542,14 @@ wait_api() { # the proxy can lag the container healthcheck
 }
 
 case "$action" in
+  init-db)
+    LG_DEMO_ML_WRITER_PASSWORD="$(get_env LG_DEMO_ML_WRITER_PASSWORD)"
+    [[ -n "$LG_DEMO_ML_WRITER_PASSWORD" ]] || fail "Demo writer password is missing."
+    export LG_DEMO_ML_WRITER_PASSWORD
+    docker exec -i -e LG_DEMO_ML_WRITER_PASSWORD lg-postgres bash -s -- init < "$repo/airflow/config/demo_db.sh"
+    unset LG_DEMO_ML_WRITER_PASSWORD
+    echo "[demo] Demo database initialized." >&3
+    ;;
   up)
     load_demo_services
     for key in AIRFLOW_ADMIN_PASSWORD AIRFLOW_FERNET_KEY AIRFLOW_SECRET_KEY AIRFLOW_JWT_SECRET AIRFLOW_DB_PASSWORD LG_DEMO_ML_WRITER_PASSWORD; do
@@ -562,7 +571,11 @@ case "$action" in
     LG_DEMO_ML_WRITER_PASSWORD="$("${compose[@]}" config --format json |
       jq -er '.services["airflow-scheduler"].environment.LG_DEMO_ML_WRITER_PASSWORD | select(length > 0)')"
     export LG_DEMO_ML_WRITER_PASSWORD
-    docker exec -i -e LG_DEMO_ML_WRITER_PASSWORD lg-postgres bash -s -- init < "$repo/airflow/config/demo_db.sh"
+    if ! docker exec -e LG_DEMO_ML_WRITER_PASSWORD lg-postgres sh -c \
+      'export PGPASSWORD="$LG_DEMO_ML_WRITER_PASSWORD"; psql -X -w -h 127.0.0.1 -U lg_demo_ml_writer -d learnguard_demo -Atqc "SELECT 1"' >/dev/null 2>&1; then
+      echo "[demo] Demo database is not initialized or its credentials are invalid; run the approved init-db workflow." >&3
+      exit 1
+    fi
     unset LG_DEMO_ML_WRITER_PASSWORD
     # The Postgres image only uses POSTGRES_PASSWORD to initialize empty volumes.
     # Update the metadata role explicitly for upgrades from the old password fallback.

@@ -72,6 +72,13 @@ jobs:
                   ['git', 'show', f'{commit}:deploy/releases/prod.yaml'], text=True))
               if manifest['schema'] != 'release-manifest.v2':
                   raise SystemExit('Unsupported release manifest')
+              pins = yaml.safe_load(subprocess.check_output(
+                  ['git', 'show', f'{sha}:deploy/releases/sources.yaml'], text=True))['components']
+              for component, pin in (('api', 'api'), ('frontend', 'fe'), ('ml_batch', 'ml')):
+                  source = manifest['components'][component]
+                  tested = pins[pin]
+                  if source.get('source_repo') != tested['repo'] or source.get('source_commit') != tested['ref']:
+                      raise SystemExit(f'Manifest {component} source differs from tested source pin')
               values = {key: manifest['components'][name]['image'] for key, name in names.items()}
           else:
               raise SystemExit('Images and sha must all come from the calling release')

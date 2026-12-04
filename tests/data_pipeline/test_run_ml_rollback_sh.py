@@ -48,7 +48,7 @@ class RunMlRollbackTest(unittest.TestCase):
         )
 
     def test_rollback_needs_no_dataset_and_reports_the_champion_change(self):
-        result = self.run_ml("--mode", "rollback", "--target-release-id", "release-old")
+        result = self.run_ml("--mode", "rollback", "--approved", "--target-release-id", "release-old")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("champion_before=release-new champion_after=release-old", result.stdout)
         calls = self.log.read_text(encoding="utf-8")
@@ -56,7 +56,7 @@ class RunMlRollbackTest(unittest.TestCase):
         self.assertIn("docker-compose.mlops.yml", calls)
 
     def test_worker_failure_is_reported(self):
-        result = self.run_ml("--mode", "rollback", STUB_FAIL="true")
+        result = self.run_ml("--mode", "rollback", "--approved", STUB_FAIL="true")
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAILED mode=rollback", result.stdout)
 

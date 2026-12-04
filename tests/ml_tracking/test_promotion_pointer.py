@@ -87,6 +87,26 @@ class PromotionPointerTest(unittest.TestCase):
             self.run_pipeline("rollback-fails", mode="rollback")
         self.assertEqual(self.pointer(), before)
 
+    def test_rollback_copy_failure_is_resumable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary) / "artifacts"
+            self.assertEqual(self.run_pipeline("first", artifacts=artifacts)[0], 0)
+            self.assertEqual(self.run_pipeline("second", artifacts=artifacts, mode="force-retrain")[0], 0)
+            pointer = self.pipeline.get_active_release_pointer_path(artifacts)
+            before = pointer.read_bytes()
+            original = self.pipeline.shutil.copy2
+            def fail_ledger(src, dst, *args, **kwargs):
+                if str(dst).endswith("snapshot.ledger.json"):
+                    raise OSError("ledger copy failed")
+                return original(src, dst, *args, **kwargs)
+            with (patch.object(self.pipeline.shutil, "copy2", side_effect=fail_ledger),
+                  self.assertRaisesRegex(OSError, "ledger copy failed")):
+                self.run_pipeline("failed-rollback", artifacts=artifacts, mode="rollback")
+            self.assertEqual(pointer.read_bytes(), before)
+            code, report = self.run_pipeline("retry-rollback", artifacts=artifacts, mode="rollback")
+            self.assertEqual((code, report.outcome), (0, "ROLLED_BACK_RELEASE"))
+            self.assertEqual(report.active_release_id, "release-first")
+
     def test_rollback_restores_the_previous_champion_once_and_records_lineage(self):
         with tempfile.TemporaryDirectory() as temporary:
             artifacts = Path(temporary) / "artifacts"

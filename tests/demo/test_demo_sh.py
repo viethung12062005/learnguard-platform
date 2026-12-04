@@ -309,6 +309,19 @@ class DemoShStubTests(unittest.TestCase):
             check=False,
         )
 
+    def test_database_initialization_requires_approved_workflow(self) -> None:
+        workflow = yaml.safe_load((REPO_ROOT / ".github/workflows/demo-oci.yml").read_text())
+        self.assertEqual(workflow["jobs"]["demo"]["environment"], "production")
+        self.assertIn("init-db", workflow[True]["workflow_dispatch"]["inputs"]["action"]["options"])
+        script = DEMO_SCRIPT.read_text()
+        actions = script.split('case "$action" in', 2)[2]
+        init, up = actions.split("  init-db)", 1)[1].split("  up)", 1)
+        up = up.split("  down)", 1)[0]
+        self.assertIn('demo_db.sh', init)
+        self.assertNotIn('demo_db.sh', up)
+        self.assertIn('-U lg_demo_ml_writer -d learnguard_demo', up)
+        self.assertIn('Demo database is not initialized', up)
+
     def test_help_lists_new_commands(self) -> None:
         res = self._run_demo("--help")
         self.assertEqual(res.returncode, 0)

@@ -857,8 +857,6 @@ def rollback_active_release(
     )
     scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
 
-    update_active_release_pointer(artifacts, resolved_target)
-
     # Restore the canonical snapshot of the rolled-back Champion
     canonical_snapshot_dir = artifacts / "feature_snapshot_m2"
     canonical_snapshot_dir.mkdir(parents=True, exist_ok=True)
@@ -866,6 +864,8 @@ def rollback_active_release(
     target_ledger = target_snap.parent / f"{target_snap.stem}.ledger.json"
     if target_ledger.is_file():
         shutil.copy2(target_ledger, canonical_snapshot_dir / "snapshot.ledger.json")
+
+    update_active_release_pointer(artifacts, resolved_target)
 
     _log(
         f"Rolled back active release from {current_rel.get('release_id')} -> "

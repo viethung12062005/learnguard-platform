@@ -78,6 +78,8 @@ services:
         condition: service_healthy
     environment:
       KAFKA_HEAP_OPTS: -Xmx128m
+      DEMO_TOPIC_RETENTION_MS: ${DEMO_TOPIC_RETENTION_MS:-604800000}
+      DEMO_PIPELINE_RETENTION_MS: ${DEMO_PIPELINE_RETENTION_MS:-604800000}
     entrypoint: ["/bin/sh", "/opt/learnguard/streaming/topics.sh"]
     volumes:
       - ../streaming/topics.sh:/opt/learnguard/streaming/topics.sh:ro

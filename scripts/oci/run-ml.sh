@@ -8,6 +8,7 @@ set -euo pipefail
 
 MODE="auto"
 NO_DEPS=false
+APPROVED=false
 LG_BASE="${LG_BASE:-/opt/learnguard}"
 COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
 LOG_DIR="${LG_LOG_DIR:-/var/log/learnguard}"
@@ -19,12 +20,16 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
     --no-deps) NO_DEPS=true; shift ;;
+    --approved) APPROVED=true; shift ;;
     --target-release-id) TARGET_RELEASE="$2"; shift 2 ;;
     -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
 case "${MODE}" in auto|detect-only|force-retrain|rollback) ;; *) echo "invalid --mode: ${MODE}" >&2; exit 2 ;; esac
+if [[ "${MODE}" == rollback && "${APPROVED}" != true ]]; then
+  echo "rollback requires --approved" >&2; exit 2
+fi
 if [[ -n "${TARGET_RELEASE}" ]] && ! [[ "${MODE}" == rollback && "${TARGET_RELEASE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
   echo "invalid --target-release-id (rollback mode only)" >&2; exit 2
 fi

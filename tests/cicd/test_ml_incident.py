@@ -36,6 +36,9 @@ printf 'docker %s\\n' "$*" >> "$STUB_LOG"
 
 RUN_ML_STUB = """#!/usr/bin/env bash
 printf 'run-ml %s\\n' "$*" >> "$STUB_LOG"
+if [[ "$*" == *"--mode rollback"* ]]; then
+  printf '{"current_release":{"release_id":"%s"}}' "${@: -1}" > "$STUB_POINTER"
+fi
 [[ -z "${STUB_NEW_CHAMPION:-}" ]] ||
   printf '{"current_release":{"release_id":"%s"}}' "$STUB_NEW_CHAMPION" > "$STUB_POINTER"
 printf '{"run_id":"new-run","outcome":"%s"}' "${STUB_OUTCOME:-retrained}" > "$STUB_LAST_RUN"
@@ -128,11 +131,7 @@ class Base(unittest.TestCase):
 
 class UnattendedMonitorTest(Base):
     def test_unattended_monitor_never_starts_services(self) -> None:
-        # The real run-ml.sh, only its fixed log directory redirected.
-        text = (SCRIPT.parent / "run-ml.sh").read_text(encoding="utf-8")
-        fixed = 'LOG_DIR="/var/log/learnguard"'
-        self.assertIn(fixed, text)
-        run_ml = executable(self.tmp / "real-run-ml.sh", text.replace(fixed, f'LOG_DIR="{self.tmp / "log"}"'))
+        run_ml = SCRIPT.parent / "run-ml.sh"
         oulad = self.data / "oulad"
         oulad.mkdir(parents=True)
         for name in ("assessments", "courses", "studentAssessment", "studentInfo", "studentRegistration",
@@ -154,6 +153,21 @@ class UnattendedMonitorTest(Base):
                     self.assertEqual(result.returncode, 1, result.stdout)
                     self.assertIn(f"postgres is {state}", report["error"])
                     self.assertNotIn("ml-worker", self.calls())
+
+    def test_rollback_requires_approval_and_no_deps_preserves_services(self) -> None:
+        run_ml = SCRIPT.parent / "run-ml.sh"
+        executable(self.tmp / "bin" / "docker", PG_STATE_STUB)
+        env = {**self.env, "STUB_PG": "running/healthy"}
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", str(run_ml), *args], env=env, capture_output=True,
+                                  text=True, timeout=30, check=False)
+        refused = run("--mode", "rollback", "--no-deps")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("approved", refused.stderr)
+        result = run("--mode", "rollback", "--no-deps", "--approved")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("run --rm --no-deps ml-worker --mode rollback", self.calls())
+        self.assertNotRegex(self.calls(), r" (up|start|restart|create)( |$)")
 
 
 class PayloadAllowlistTest(Base):
@@ -325,7 +339,7 @@ class VmActionTest(Base):
         self.assertEqual(self.run_script("rollback", "data_drift", "prod", "r1").returncode, 3)
         rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
         self.assertEqual((rolled["result"], rolled["champion"]), ("rolled_back", "release-old"))
-        self.assertIn("ml-worker --mode rollback --target-release-id release-old", self.calls())
+        self.assertIn("run-ml --mode rollback --approved --target-release-id release-old", self.calls())
 
     def test_healthy_hold_verifies_without_rollback(self) -> None:
         self.ok_json("remediate", "data_quarantine", "prod", "r1")

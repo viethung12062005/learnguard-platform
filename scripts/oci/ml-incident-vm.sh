@@ -444,13 +444,7 @@ verify() { # kind scope [run_id]
 }
 
 ml_rollback() { # target_release_id
-  local compose
-  exec 7>>"${LG_BASE}/.ml.lock"
-  flock -n 7 || die "another ML run holds ${LG_BASE}/.ml.lock" 75
-  cd "${COMPOSE_DIR}"
-  compose=(docker compose --env-file .env -f docker-compose.prod.yml)
-  [[ "$(get_env ENABLE_MLOPS)" != true ]] || compose+=(-f docker-compose.mlops.yml --profile mlops)
-  "${compose[@]}" --profile batch run --rm ml-worker --mode rollback --target-release-id "$1"
+  bash "${LG_RUN_ML_SH}" --mode rollback --approved --target-release-id "$1"
 }
 
 rollback() { # kind scope run_id [--approved]

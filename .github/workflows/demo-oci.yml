@@ -6,7 +6,7 @@ on:
       action:
         description: Demo action
         type: choice
-        options: [up, scenario, status, down]
+        options: [init-db, up, scenario, status, down]
         default: status
       scenario:
         description: Scenario for the scenario action
@@ -65,7 +65,7 @@ jobs:
           set -euo pipefail
           args=("$DEMO_ACTION")
           case "$DEMO_ACTION" in
-            up|status|down) ;;
+            init-db|up|status|down) ;;
             scenario)
               case "$DEMO_SCENARIO" in
                 baseline_no_drift|gradual_covariate_drift|new_semester_cohort|corrupted_feed_quarantine|rejected_challenger_guard) ;;

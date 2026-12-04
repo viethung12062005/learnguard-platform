@@ -40,7 +40,7 @@ ENV_FILE="${COMPOSE_DIR}/.env"
 
 SHA=""; API_IMAGE=""; FE_IMAGE=""; ML_IMAGE=""; HOST="${DEFAULT_HOST}"; STAGING=false; DRY_RUN=false
 STARTED=""; STATUS="running"; TLS_WAS_ON=false; TLS_FLIPPED=false
-UNVERIFIED=false; PREV_IMAGES=()
+UNVERIFIED=false; PREV_IMAGES=(); CERT_BACKUP=""
 
 log() { printf '[run-deploy] %s - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
@@ -93,6 +93,16 @@ write_status() { # $1 = status, $2 = finished (may be empty)
 # The new images are running but were not verified: put the previous state back.
 restore_previous() {
   local last_good="${COMPOSE_DIR}/last_good_release.env" pair
+  if [[ -n "${CERT_BACKUP}" && -f "${CERT_BACKUP}/complete" ]]; then
+    local cert
+    for cert in fullchain.pem privkey.pem; do
+      if [[ -e "${CERT_BACKUP}/${cert}" ]]; then
+        cp -p "${CERT_BACKUP}/${cert}" "${LG_BASE}/certs/${cert}" || log "CRITICAL: could not restore ${cert}"
+      else
+        rm -f "${LG_BASE}/certs/${cert}" || log "CRITICAL: could not remove ${cert}"
+      fi
+    done
+  fi
   set_kv ENABLE_TLS "${TLS_WAS_ON}" "${ENV_FILE}" || log "ERROR: could not restore ENABLE_TLS"
   rm -f "${last_good}.pending"
   if [[ -s "${last_good}" ]]; then
@@ -130,6 +140,7 @@ on_exit() {
   if [[ -n "${STARTED}" && -d "${LG_STATE_DIR}" ]]; then
     write_status "${STATUS}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" || true
   fi
+  [[ -z "${CERT_BACKUP}" ]] || rm -rf "${CERT_BACKUP}"
   log "Finished with status=${STATUS} (exit ${rc})."
   summary "${rc}"
   exit "${rc}"
@@ -272,6 +283,14 @@ main() {
     --api-image "${API_IMAGE}" --fe-image "${FE_IMAGE}" --ml-image "${ML_IMAGE}"
   UNVERIFIED=true
 
+  CERT_BACKUP="$(mktemp -d "${LG_BASE}/.cert-backup.XXXXXX")"
+  chmod 0700 "${CERT_BACKUP}"
+  for key in fullchain.pem privkey.pem; do
+    if [[ -e "${LG_BASE}/certs/${key}" ]]; then
+      cp -p "${LG_BASE}/certs/${key}" "${CERT_BACKUP}/${key}"
+    fi
+  done
+  touch "${CERT_BACKUP}/complete"
   "${bootstrap}" --phase tls "${bs_args[@]}"
   TLS_FLIPPED=false   # the tls phase already set ENABLE_TLS=true and re-applied the overlay
 

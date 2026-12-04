@@ -54,6 +54,8 @@ triage, diagnose, remediate, verify, rollback (only when needed), record.
 | `uncertainty_spike` | `monitor` | `hold` | no |
 | `service_down` | `recover` (`demo.sh recover`) | `demo_up` (`demo.sh up`) | yes |
 
+Initialize the demo database with the `demo-oci.yml` `init-db` action, which requires `production` approval. Unattended `demo_up` requires the initialized database and valid writer credentials; it fails otherwise. VM shell access is an operator-controlled path.
+
 `monitor` never starts or recreates a service: if `lg-postgres` is not running and healthy the remediation fails and its JSON `error` says so. Handle that as `service_down`.
 
 `hold` changes nothing: investigate with the diagnosis artifact. There is one API container, so alerts report `llm_degraded` as `scope=prod` even for the demo fault, and `restore_llm` always needs approval. A `run_id` of `none` is replaced by `gh-<workflow run id>`. The poll fallback does not carry the alert `run_id`; diagnosis then uses the newest report. Demo retraining is done by the demo Airflow DAG; use a scenario replay.
@@ -77,7 +79,7 @@ bash /opt/learnguard/scripts/oci/ml-incident-vm.sh verify data_drift prod
 
 ## Redeploy a previous known-good release
 
-Production deploys accept no free-form image digests. A manual run of `cd-oci-prod.yml` on `main` takes the digests from `deploy/releases/prod.yaml` as committed on `main`, runs the platform tests, then waits for `production` approval. The platform scripts and compose files come from current `main`; only the images come from the chosen manifest, and database migrations are not reverted.
+Production deploys accept no free-form image digests. A manual run of `cd-oci-prod.yml` on `main` takes the digests from `deploy/releases/prod.yaml` as committed on `main`, runs the platform tests, and refuses manifests whose source repositories or commits differ from the tested pins in `sources.yaml`. The deployment requires `production` approval. The platform scripts and compose files come from current `main`; only the images come from the chosen manifest, and database migrations are not reverted.
 
 ```bash
 git log --format='%H %ad %s' --date=short origin/main -- deploy/releases/prod.yaml

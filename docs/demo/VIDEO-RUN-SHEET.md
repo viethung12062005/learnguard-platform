@@ -70,7 +70,7 @@ still contain them. Say so if asked.
 | 7:00-8:00 | Highlights and limits | Grafana or the queue | See below. |
 
 Highlights: gated promotion, quarantine and dead-letter topic, idempotent rollback with lineage,
-safe fallbacks, production changes behind the GitHub `production` approval.
+safe fallbacks, GitHub workflow production changes behind the `production` approval. VM shell access is an operator-controlled path. Initialize the demo database using the approved `demo-oci.yml` `init-db` action before starting the demo.
 
 Limits to state plainly: single VM, no high availability; drift, labels and failures are injected
 into simulated OULAD data; the demo champion is trained on that simulator, not on the production
