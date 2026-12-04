@@ -15,7 +15,7 @@ Bảng tính năng theo cảnh và trạng thái kiểm chứng: [VIDEO-RUNBOOK.
 | Luồng sử dụng bình thường | 2, 3, 4 | Hàng đợi, hồ sơ, brief tạo/sửa/chấp nhận/từ chối, `/audit` | DeepSeek thật và VM chưa kiểm chứng |
 | AI bất định hoặc lỗi | 5, 6, 6b, 7 | Bốn trạng thái dự đoán; `demo-oci.yml` `llm-fault`; các case trong `demo.sh run` | 6b và giao diện lỗi AI chưa kiểm chứng trên VM |
 | Lỗi hệ thống và phục hồi | 9 | `demo-oci.yml` `api-outage` và `reset` | Nút chưa chạy trên VM |
-| Điểm nổi bật và giới hạn | 7, 8, 10, 11 | MLflow, Grafana, `ml-incident.yml`, `release-oci.yml`, `infra/oci` | `incident-ops` chưa tạo; XGBoost chờ kiểm chứng |
+| Điểm nổi bật và giới hạn | 7, 8, 10, 11 | MLflow, Grafana, `ml-incident.yml`, `release-oci.yml`, `infra/oci` | `incident-ops` chưa tạo; XGBoost bị cổng hành vi từ chối trên dữ liệu thật |
 
 ## 2. Hành vi UI và API với AI bất định và LLM lỗi (pin hiện tại)
 
@@ -66,4 +66,4 @@ Bảng tính năng theo cảnh và trạng thái kiểm chứng: [VIDEO-RUNBOOK.
 - OULAD ngoại tuyến tại ngày cắt 27; Kafka/Airflow phát dữ liệu mô phỏng.
 - Ngưỡng cảnh báo chưa hiệu chỉnh.
 - Nginx giới hạn đăng nhập 5 lần/phút (burst 5); các UI quản trị 30 yêu cầu/giây (burst 120).
-- XGBoost đang được bổ sung, chờ kiểm chứng.
+- XGBoost là tùy chọn cần phê duyệt; trên OULAD thật (chạy cục bộ) bị cổng hành vi từ chối, production giữ Logistic ([xgboost-champion.md](../04-devops/xgboost-champion.md)).

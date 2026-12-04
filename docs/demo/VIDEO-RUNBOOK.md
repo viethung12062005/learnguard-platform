@@ -213,7 +213,7 @@ Quy tắc an toàn:
 - **Bấm:** T6: mở run `case-bad-feed-…` → **Graph**; run `labels-case-late-labels-…`. T7: mở
   **Messages** của `lg.vle.events.dlq`. T8: experiment `learnguard-demo`, mở run mới nhất.
 
-> Phía sau là đường ống dữ liệu. Chúng em đã chạy trước các kịch bản và đây là kết quả. Dữ liệu mô phỏng được phát qua Kafka, Airflow điều phối. Khi dữ liệu hỏng, bản ghi lỗi vào hàng chết, cả đợt bị cách ly và mô hình đang dùng được giữ nguyên. Khi phân phối thay đổi nhưng chưa có nhãn, hệ thống chỉ cảnh báo. Khi nhãn đến muộn, nó huấn luyện mô hình thách thức. Mô hình mới chỉ được thăng cấp khi qua ba cổng dữ liệu, học máy và hành vi, và có thể quay lại bản trước. MLflow lưu lịch sử thí nghiệm. Mô hình XGBoost đang được bổ sung, chưa kiểm chứng nên chúng em không trình diễn.
+> Phía sau là đường ống dữ liệu. Chúng em đã chạy trước các kịch bản và đây là kết quả. Dữ liệu mô phỏng được phát qua Kafka, Airflow điều phối. Khi dữ liệu hỏng, bản ghi lỗi vào hàng chết, cả đợt bị cách ly và mô hình đang dùng được giữ nguyên. Khi phân phối thay đổi nhưng chưa có nhãn, hệ thống chỉ cảnh báo. Khi nhãn đến muộn, nó huấn luyện mô hình thách thức. Mô hình mới chỉ được thăng cấp khi qua ba cổng dữ liệu, học máy và hành vi, và có thể quay lại bản trước. MLflow lưu lịch sử thí nghiệm. Mô hình XGBoost đang được bổ sung, chưa kiểm chứng nên chúng em không trình diễn. Chúng em cũng đã thử XGBoost: trên dữ liệu thật mô hình này chính xác hơn, nhưng bị cổng hành vi chặn, nên hệ thống vẫn giữ mô hình Logistic.
 
 - **Mong đợi [CỤC BỘ cho logic từng trường hợp; qua DockerOperator và trên VM chưa kiểm chứng]:**
   bad feed: nhánh `quarantine`, champion giữ nguyên; late labels: lần đầu `WARN_MONITOR` / `no_action`,
@@ -321,7 +321,7 @@ Cảnh phụ 6b thêm 37 tiếng. Nếu người đọc chậm hơn khi diễn t
 | Kafka, Airflow | 7 | [CỤC BỘ] (DockerOperator và lịch chạy không được test cục bộ) |
 | Drift, cách ly, cổng chất lượng, nhãn đến muộn | 7 | [CỤC BỘ]; VM chưa kiểm chứng |
 | Thăng cấp và rollback mô hình | 7 | [CỤC BỘ] trên champion demo; VM chưa kiểm chứng |
-| Mô hình XGBoost | 7 (một câu) | **Đang bổ sung, chờ kiểm chứng**; không trình diễn |
+| Mô hình XGBoost | 7 (một câu) | Tùy chọn, cần phê duyệt; trên OULAD thật (chạy cục bộ) chính xác hơn nhưng bị cổng hành vi từ chối; production giữ Logistic |
 | MLflow | 7 | [MÃ]; VM chưa kiểm chứng |
 | Prometheus, Grafana Control Room | 8 | [CỤC BỘ]; một số panel chưa có dữ liệu |
 | Cảnh báo (Alertmanager, alert-relay) | 8 | [CỤC BỘ] với GitHub giả; email cần cấu hình riêng, chưa kiểm chứng |
@@ -351,7 +351,7 @@ Cảnh phụ 6b thêm 37 tiếng. Nếu người đọc chậm hơn khi diễn t
 | API crash thật thì sao? | Docker tự khởi động lại nhờ `restart: unless-stopped`. Nút trong video là dừng có chủ đích nên script phải khởi động lại. |
 | Rollback ứng dụng có hoàn tác cơ sở dữ liệu không? | Không. Rollback đổi ảnh container; migration có thể cần khôi phục riêng. |
 | Rủi ro bảo mật lớn nhất của phần demo? | Airflow dùng Docker socket proxy; proxy không lọc nội dung yêu cầu, nên chiếm được scheduler là rủi ro cao. Nó nằm trên mạng nội bộ. |
-| XGBoost đâu? | Đang bổ sung, cần người duyệt để thăng cấp, chưa kiểm chứng trên máy chủ. |
+| XGBoost đâu? | Đã thử trên dữ liệu thật ở máy cục bộ: ROC-AUC 0,727 so với 0,706, PR-AUC 0,720 so với 0,696, ECE 0,091 so với 0,124. Nhưng khi chỉ tăng số lượt học, nhiều trường hợp điểm rủi ro lại tăng: cổng hành vi đạt 77,5% trong khi yêu cầu 95%. Vì vậy production vẫn dùng Logistic. |
 
 ## 7. Giới hạn đã biết
 
