@@ -351,6 +351,26 @@ class VmActionTest(Base):
         rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
         self.assertEqual(rolled["champion"], "release-old")
 
+    def test_retry_with_a_new_plan_records_that_action_and_keeps_the_first_champion(self) -> None:
+        self.drift(False)
+        self.ok_json("remediate", "data_drift", "prod", "r1", STUB_OUTCOME="detect_only")
+        self.drift(True)
+        retried = self.ok_json("remediate", "data_drift", "prod", "r1", "--approved",
+                               STUB_NEW_CHAMPION="release-new")
+        self.assertEqual((retried["action"], retried["champion_before"]), ("retrain", "release-old"))
+        result = self.run_script("verify", "data_drift", "prod", "r1", STUB_HEALTH="DEGRADED")
+        self.assertTrue(json.loads(result.stdout)["rollback_needed"], result.stdout)
+        # A later non-retrain retry must not hide the champion change made by the retrain.
+        self.drift(False)
+        self.ok_json("remediate", "data_drift", "prod", "r1", STUB_OUTCOME="detect_only")
+        state = self.data / "incidents" / "state" / "data_drift-prod-r1.json"
+        self.assertEqual(json.loads(state.read_text()),
+                         {"action": "monitor", "champion_before": "release-old", "retrained": True})
+        result = self.run_script("verify", "data_drift", "prod", "r1", STUB_HEALTH="DEGRADED")
+        self.assertTrue(json.loads(result.stdout)["rollback_needed"], result.stdout)
+        rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual((rolled["result"], rolled["champion"]), ("rolled_back", "release-old"))
+
     def test_invalid_checkpoint_fails_closed(self) -> None:
         self.drift(True)
         state = self.data / "incidents" / "state" / "data_drift-prod-r1.json"
@@ -406,6 +426,37 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn("rollback_needed", jobs["rollback"]["if"])
         self.assertIn("always()", jobs["record"]["if"])
         self.assertEqual(self.workflow[True]["repository_dispatch"]["types"], ["ml_incident"])
+
+    def test_record_classifies_by_the_remediate_job_result(self) -> None:
+        step = next(s for s in self.workflow["jobs"]["record"]["steps"] if "conclusion=" in s.get("run", ""))
+        self.assertEqual(step["env"]["REMEDIATE_JOB"], "${{ needs.remediate.result }}")
+        # (remediate job, remediate output, verify, rollback, plan) -> conclusion
+        cases = (
+            (("failure", "failed", "success", "skipped", "monitor"), "failure"),
+            (("failure", "failed", "success", "skipped", "retrain"), "failure"),
+            (("failure", "", "success", "skipped", "hold"), "failure"),
+            (("cancelled", "", "success", "skipped", "retrain"), "failure"),
+            (("failure", "failed", "failure", "success", "retrain"), "rolled_back"),
+            (("failure", "failed", "failure", "failure", "retrain"), "rollback_failed"),
+            (("success", "rejected", "success", "skipped", "retrain"), "rejected"),
+            (("success", "rejected", "failure", "skipped", "retrain"), "failure"),
+            (("success", "noop", "success", "skipped", "monitor"), "monitored"),
+            (("success", "ok", "success", "skipped", "retrain"), "success"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            stub = Path(tmp) / "scripts" / "oci" / "ml-incident-vm.sh"
+            stub.parent.mkdir(parents=True)
+            stub.write_text('printf "%s" "$9" > conclusion\n', encoding="utf-8")
+            for (job, output, verify, rollback, plan), expected in cases:
+                with self.subTest(job=job, output=output, verify=verify, rollback=rollback, plan=plan):
+                    env = {"PATH": os.environ["PATH"], "STATUS": "firing", "STARTED": "0", "KIND": "data_drift",
+                           "SCOPE": "prod", "RUN_ID": "r1", "GITHUB_RUN_ID": "1", "PLAN": plan,
+                           "GITHUB_STEP_SUMMARY": str(Path(tmp) / "summary.md"), "REMEDIATE_JOB": job,
+                           "REMEDIATION": output, "VERIFY": verify, "ROLLBACK": rollback}
+                    result = subprocess.run(["bash", "-c", step["run"]], cwd=tmp, env=env,
+                                            capture_output=True, text=True, timeout=30, check=False)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual((Path(tmp) / "conclusion").read_text(), expected)
 
 
 if __name__ == "__main__":

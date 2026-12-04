@@ -130,25 +130,29 @@ jobs:
 
           components = yaml.safe_load(Path("deploy/releases/sources.yaml").read_text(encoding="utf-8"))["components"]
           for name in ("ml", "api"):
-              ref = str(components[name]["ref"])
+              repo, ref = str(components[name]["repo"]), str(components[name]["ref"])
+              if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+                  raise SystemExit(f"components.{name}.repo is invalid")
               if not re.fullmatch(r"[0-9a-f]{40}", ref):
                   raise SystemExit(f"components.{name}.ref must be a 40-hex commit SHA")
-              print(f"{name}={ref}")
+              print(f"{name}_repo={repo}\n{name}_ref={ref}")
           PY
 
       - name: Checkout Data-ML-MLOPS (sibling repo if available or remote)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: ntk223/Data-ML-MLOPS
-          ref: ${{ steps.pins.outputs.ml }}
+          repository: ${{ steps.pins.outputs.ml_repo }}
+          ref: ${{ steps.pins.outputs.ml_ref }}
           path: Data-ML-MLOPS
+          persist-credentials: false
 
       - name: Checkout BE-MLOPS (sibling repo if available or remote)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: ntk223/BE-MLOPS
-          ref: ${{ steps.pins.outputs.api }}
+          repository: ${{ steps.pins.outputs.api_repo }}
+          ref: ${{ steps.pins.outputs.api_ref }}
           path: BE-MLOPS
+          persist-credentials: false
 
       - name: Install dependencies and sibling packages
         run: |

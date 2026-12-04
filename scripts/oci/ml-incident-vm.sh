@@ -346,7 +346,7 @@ open_log() { # name -> LOG
 }
 
 remediate() { # kind scope run_id [--approved]
-  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" before attempt_before after prev_run run result=ok rc=0 state tmp
+  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" before attempt_before after prev_run run result=ok rc=0 state tmp checkpoint
   current_plan "${kind}" "${scope}" "${run_id}"
   if [[ "${approved}" != --approved ]] && needs_approval "${PLAN}" "${scope}"; then
     die "plan '${PLAN}' changes production and needs the approved job" 3
@@ -357,18 +357,22 @@ remediate() { # kind scope run_id [--approved]
   state="$(state_file "${kind}" "${scope}" "${run_id}")"
   attempt_before="$(champion "${scope}")"
   prev_run="$(jq -r '.run_id // ""' <<<"$(last_run "${scope}")")"
-  # The deployment lock serializes checkpoint creation and retries. Publish complete JSON
-  # before remediation starts so interruption cannot replace the original champion.
-  if [[ ! -e "${state}" ]]; then
-    tmp="$(mktemp "${state}.tmp.XXXXXX")"
-    if ! jq -cn --arg action "${PLAN}" --arg before "${attempt_before}" \
-      '{action: $action, champion_before: $before}' > "${tmp}" || ! mv -f "${tmp}" "${state}"; then
-      rm -f "${tmp}"
-      die "cannot write incident checkpoint" 1
-    fi
+  # The deployment lock serializes checkpoint creation and retries. A retry keeps the first
+  # champion_before and records its own action; "retrained" stays set once any attempt retrained.
+  # Publish complete JSON before remediation starts so interruption cannot lose either.
+  checkpoint="$(jq -cn --arg before "${attempt_before}" '{action: "none", champion_before: $before}')"
+  if [[ -e "${state}" ]]; then
+    checkpoint="$(jq -ce 'select((.action | type) == "string" and (.champion_before | type) == "string")' "${state}")" ||
+      die "invalid incident checkpoint" 1
   fi
-  before="$(jq -er 'select((.action | type) == "string" and (.champion_before | type) == "string") | .champion_before' "${state}")" ||
-    die "invalid incident checkpoint" 1
+  before="$(jq -r '.champion_before' <<<"${checkpoint}")"
+  tmp="$(mktemp "${state}.tmp.XXXXXX")"
+  if ! jq -c --arg action "${PLAN}" \
+    '{action: $action, champion_before, retrained: (.retrained == true or .action == "retrain" or $action == "retrain")}' \
+    <<<"${checkpoint}" > "${tmp}" || ! mv -f "${tmp}" "${state}"; then
+    rm -f "${tmp}"
+    die "cannot write incident checkpoint" 1
+  fi
   case "${PLAN}" in
     retrain) bash "${LG_RUN_ML_SH}" --mode auto >>"${LOG}" 2>&1 || rc=$? ;;
     # Unattended on prod: --no-deps so diagnosis never starts or recreates a service.
@@ -407,13 +411,14 @@ add_check() { # name ok detail
 }
 
 verify() { # kind scope [run_id]
-  local kind="$1" scope="$2" state action="none" before="" now out outcome changed=false rollback=false
+  local kind="$1" scope="$2" state action="none" retrained=false before="" now out outcome changed=false rollback=false
   open_log verify
   if [[ -n "${3:-}" ]]; then state="$(state_file "${kind}" "${scope}" "$3")"
   else state="$(newest "${DATA_ROOT}/incidents/state/${kind}-${scope}-"*.json)"; fi
   if [[ -r "${state}" ]]; then
     action="$(jq -r '.action // "none"' "${state}")"
     before="$(jq -r '.champion_before // ""' "${state}")"
+    retrained="$(jq -r '.retrained == true or .action == "retrain"' "${state}")"
   fi
   add_check remediation_recorded "$([[ "${action}" != none ]] && echo true || echo false)" "action=${action}"
   now="$(champion "${scope}")"
@@ -430,8 +435,8 @@ verify() { # kind scope [run_id]
     if [[ -f "${LLM_OVERRIDE}" ]]; then add_check llm_override_absent false "override still present"
     else add_check llm_override_absent true removed; fi
   fi
+  [[ "${retrained}" != true || "${now}" == "${before}" ]] || changed=true
   if [[ "${action}" == retrain ]]; then
-    [[ "${now}" == "${before}" ]] || changed=true
     outcome="$(jq -r '.outcome // "none"' <<<"$(last_run "${scope}")")"
     case "${outcome}" in
       retrained|rejected|skipped) add_check pipeline_outcome true "${outcome}" ;;
@@ -458,14 +463,15 @@ ml_rollback() { # target_release_id
 }
 
 rollback() { # kind scope run_id [--approved]
-  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" state action before now result=noop rc=0
+  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" state action retrained before now result=noop rc=0
   state="$(state_file "${kind}" "${scope}" "${run_id}")"
   [[ -r "${state}" ]] || die "no remediation state for this incident; nothing is rolled back" 1
   action="$(jq -r '.action // "none"' "${state}")"
+  retrained="$(jq -r '.retrained == true or .action == "retrain"' "${state}")"
   before="$(jq -r '.champion_before // ""' "${state}")"
   now="$(champion "${scope}")"
   open_log rollback
-  if [[ "${action}" == retrain && "${now}" != "${before}" ]]; then
+  if [[ "${retrained}" == true && "${now}" != "${before}" ]]; then
     [[ "${scope}" == prod ]] || die "model rollback is only defined for scope=prod" 1
     [[ "${approved}" == --approved ]] || die "model rollback changes production and needs the approved job" 3
     [[ "${before}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || die "invalid previous release id" 1

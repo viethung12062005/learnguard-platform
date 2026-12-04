@@ -421,6 +421,7 @@ jobs:
           STATUS: ${{ needs.triage.outputs.status }}
           STARTED: ${{ needs.triage.outputs.started }}
           PLAN: ${{ needs.diagnose.outputs.plan }}
+          REMEDIATE_JOB: ${{ needs.remediate.result }}
           REMEDIATION: ${{ needs.remediate.outputs.result }}
           VERIFY: ${{ needs.verify.result }}
           ROLLBACK: ${{ needs.rollback.result }}
@@ -429,7 +430,7 @@ jobs:
           if [[ "$STATUS" == resolved ]]; then conclusion=resolved
           elif [[ "$ROLLBACK" == success ]]; then conclusion=rolled_back
           elif [[ "$ROLLBACK" == failure ]]; then conclusion=rollback_failed
-          elif [[ "$VERIFY" != success ]]; then conclusion=failure
+          elif [[ "$REMEDIATE_JOB" != success || "$VERIFY" != success ]]; then conclusion=failure
           elif [[ "$REMEDIATION" == rejected ]]; then conclusion=rejected
           elif [[ "$PLAN" == hold || "$PLAN" == monitor ]]; then conclusion=monitored
           else conclusion=success

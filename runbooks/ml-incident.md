@@ -64,11 +64,11 @@ Initialize the demo database with the `demo-oci.yml` `init-db` action, which req
 
 Every job writes a table to the run summary and uploads its JSON result and Run Command transcript as an artifact. Each Run Command can take 3 to 4 minutes to be picked up. The VM appends one line per incident to `${LG_DATA_ROOT}/incidents/incidents.jsonl`.
 
-Conclusions: `success`, `monitored`, `rejected` (challenger refused by the gates, champion kept), `resolved`, `failure`, `rolled_back`, `rollback_failed`.
+Conclusions: `success`, `monitored`, `rejected` (challenger refused by the gates, champion kept), `resolved`, `failure`, `rolled_back`, `rollback_failed`. A failed or cancelled Remediate job is recorded as `failure` unless a rollback ran.
 
 ## Verification and rollback
 
-Verify checks that remediation was recorded, the champion pointer is readable and `demo.sh health` is `HEALTHY`, plus checks specific to the kind. Rollback runs only when verification fails after a retrain changed the champion: `ml-worker --mode rollback --target-release-id <previous>`, with a second `production` approval.
+Verify checks that remediation was recorded, the champion pointer is readable and `demo.sh health` is `HEALTHY`, plus checks specific to the kind. Rollback runs only when verification fails after a retrain changed the champion: `ml-worker --mode rollback --target-release-id <previous>`, with a second `production` approval. A retry of the same incident records its own action but keeps the champion from before the first attempt as the rollback target, even when only an earlier attempt retrained.
 
 Manual check on the VM, as `lgops`:
 
