@@ -88,6 +88,7 @@ from learnguard.evaluation.ml_gate import (
     THRESHOLDS as ML_GATE_THRESHOLDS,
 )
 from learnguard.evaluation.scorecard import GateCheck
+from learnguard.ml.adapters import LOGISTIC_MODEL_TYPE
 from learnguard.ml.contracts import (
     PREDICTION_BATCH_SCHEMA_VERSION,
     PredictionBatchExporter,
@@ -267,7 +268,7 @@ def package_verified_model_release(
     artifacts_dir: Path | str,
     release_id: str,
 ) -> dict[str, Any]:
-    """Package a self-contained immutable `model-release.v1` directory verified by `load_and_verify_model_release`."""
+    """Package a self-contained immutable `model-release.v4` Logistic release verified by `load_and_verify_model_release`."""
     release_id = _validate_run_id(release_id)
     snapshot_path = Path(snapshot_path)
     model_root = Path(model_artifact_dir)
@@ -354,7 +355,12 @@ def package_verified_model_release(
         "candidate_count": 1,
         "production_model": PRODUCTION_CANDIDATE,
         "validation_leader": PRODUCTION_CANDIDATE,
-        "random_forest_b_status": "validation_release_candidate",
+        "model_type": model_manifest["model_type"],
+        "model_contract_hash": model_manifest["model_contract_hash"],
+        "release_status": "production",
+        "operational_role": "fallback",
+        "evidence_status": "validation_only",
+        "scientific_superiority_claim": False,
         "production_threshold": budget.threshold,
         "production_metrics": production_metrics,
         "holdout_accessed": False,
@@ -395,12 +401,21 @@ def package_verified_model_release(
             "schema_version": MODEL_RELEASE_SCHEMA_VERSION,
             "release_id": release_id,
             "created_at": datetime.now(UTC).isoformat(),
+            # Same policy fields upstream `build_model_release` writes for a Logistic release.
             "release_status": "production",
             "production_release_eligible": True,
+            "deployment_eligible": True,
+            "database_write_allowed": True,
+            "allowed_score_splits": ["train", "validation"],
             "eligibility_basis": "incumbent_logistic_validation_policy",
+            "operational_role": "fallback",
+            "evidence_status": "validation_only",
+            "promotion_basis": "incumbent_legacy",
+            "scientific_superiority_claim": False,
             "scientific_evaluation_scope": "validation_only",
             "model_type": model_manifest["model_type"],
             "model_version": model_manifest["model_semantic_version"],
+            "model_contract_hash": model_manifest["model_contract_hash"],
             "model_artifact_dir": "model",
             "model_artifact_sha256": model_manifest["model_artifact_sha256"],
             "preprocessing_artifact_dir": "preprocessor",
@@ -426,8 +441,7 @@ def package_verified_model_release(
             "random_seed": 42,
             "packages": model_manifest["packages"],
             "explanation": model_manifest["explanation"],
-            "production_model_status": "incumbent_production",
-            "random_forest_b_status": "validation_release_candidate",
+            "production_model_status": "verified_fallback",
             "candidate_promotion_eligible": False,
             "holdout_reused": False,
             "holdout_access_policy": "forbidden_prior_consumed",
@@ -575,6 +589,14 @@ def _score_snapshot_with_champion_release(
     champ_pre_dir = Path(champion_release["preprocessing_dir"])
     threshold = float(champion_release.get("production_threshold", 0.5))
 
+    model_manifest = json.loads(
+        (champ_model_dir / "model.manifest.json").read_text(encoding="utf-8")
+    )
+    # This pipeline trains, scores and publishes Logistic champions only. Any other model
+    # type (for example XGBoost, which needs a governed upstream release) is refused.
+    if model_manifest.get("model_type") != LOGISTIC_MODEL_TYPE:
+        raise ValueError(f"champion_model_type_unsupported:{model_manifest.get('model_type')}")
+
     snapshot_splits = load_snapshot_partitions(snapshot_path, SPLITS)
     if snapshot_splits.snapshot_version == champion_release.get("snapshot_version"):
         return score_snapshot(
@@ -587,9 +609,6 @@ def _score_snapshot_with_champion_release(
         )
 
     # Cross-snapshot Champion inference with strict SHA-256 integrity verification
-    model_manifest = json.loads(
-        (champ_model_dir / "model.manifest.json").read_text(encoding="utf-8")
-    )
     pre_manifest = json.loads(
         (champ_pre_dir / "preprocessor.manifest.json").read_text(encoding="utf-8")
     )
@@ -719,6 +738,7 @@ def _score_snapshot_with_champion_release(
         threshold=threshold,
         no_prediction_rows=counts[PredictionStatus.NO_PREDICTION],
         release_id=str(champion_release.get("release_id", "")),
+        database_write_allowed=True,
     )
 
 
@@ -730,6 +750,8 @@ def _maybe_write_to_database(
     dsn = pg_dsn or os.environ.get("LEARNGUARD_PG_DSN", "")
     if not dsn or scoring_report.status != "ok":
         return scoring_report
+    if not scoring_report.database_write_allowed:
+        raise ValueError("prediction_store_candidate_release_forbidden")
     from learnguard.ml.predictions_store import (
         PredictionStore,
         PredictionStoreConfig,

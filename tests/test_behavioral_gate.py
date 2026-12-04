@@ -24,7 +24,7 @@ from learnguard.data.ingestion import ingest_oulad
 from learnguard.data.loading import load_snapshot_partitions
 from learnguard.evaluation.data_gate import run_data_gate
 from learnguard.evaluation.ml_gate import run_ml_gate
-from learnguard.evaluation.scorecard import EVAL_SCHEMA_VERSION
+from learnguard.evaluation.scorecard import EVAL_SCHEMA_VERSION, GateCheck, Scorecard
 from learnguard.ml.preprocessing import _prepare_split, build_preprocessing_artifact
 from learnguard.ml.training import train_logistic_baseline
 
@@ -156,6 +156,22 @@ def test_behavioral_gate_all_six_checks_pass_and_publish(tmp_path: Path) -> None
     )
     assert manifest["schema_version"] == EVAL_SCHEMA_VERSION
     assert manifest["subjects"] == ["data", "ml", "behavioral"]
+
+    # Small fairness slices carry NaN upstream; published scorecards must stay standard JSON.
+    def reject(token: str) -> None:
+        raise AssertionError(f"non-standard JSON number: {token}")
+
+    for path in eval_run_dir.glob("*.json"):
+        json.loads(path.read_text(encoding="utf-8"), parse_constant=reject)
+
+
+def test_publish_accepts_a_card_whose_checks_were_all_skipped(tmp_path: Path) -> None:
+    card = Scorecard(run_id="all-skipped", subject="ml", inputs={})
+    card.add(GateCheck("fairness_slices", "fairness", "skipped", {"gap": float("nan")}, None, "small"))
+    run_dir = publish_all_evaluation_scorecards(tmp_path, "all-skipped", [card])
+    assert json.loads((run_dir / "success.json").read_text(encoding="utf-8"))["status"] == "skipped"
+    published = json.loads((run_dir / "eval_ml.json").read_text(encoding="utf-8"))
+    assert published["checks"][0]["observed"]["gap"] is None
 
 
 def test_behavioral_gate_rejects_inverted_broken_model(tmp_path: Path) -> None:

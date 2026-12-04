@@ -1,11 +1,18 @@
 import json
 import sys
+import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from deploy.ml import retrain_pipeline as pipeline
+try:
+    from deploy.ml import retrain_pipeline as pipeline
+except ModuleNotFoundError as exc:
+    # CI Data Engineering runs this folder without the ML dependencies.
+    if exc.name not in {"joblib", "numpy", "pandas", "sklearn", "learnguard", "shap"}:
+        raise
+    raise unittest.SkipTest("Requires the ML dependencies installed by CI Platform") from exc
 
 
 def test_rollback_records_report_lineage_when_pointer_is_unavailable(tmp_path):

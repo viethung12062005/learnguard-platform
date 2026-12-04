@@ -1,11 +1,13 @@
 """The champion pointer may only move after the new champion has scored successfully."""
 
+import hashlib
 import json
 import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -47,6 +49,65 @@ class PromotionPointerTest(unittest.TestCase):
 
     def canonical_snapshot(self):
         return (self.artifacts / "feature_snapshot_m2" / "snapshot.ledger.json").read_bytes()
+
+    def release_manifest(self, artifacts, release_id):
+        path = artifacts / "model-releases" / release_id / "release.manifest.json"
+        return path, json.loads(path.read_text(encoding="utf-8"))
+
+    def test_published_release_uses_the_upstream_release_schema(self):
+        _, manifest = self.release_manifest(self.artifacts, "release-champion-two")
+        self.assertEqual(manifest["schema_version"], self.pipeline.MODEL_RELEASE_SCHEMA_VERSION)
+        self.assertTrue(manifest["database_write_allowed"])
+
+    def test_rollback_to_a_release_written_by_the_previous_ml_pin(self):
+        """Production champions predate model-release.v4 and must stay restorable."""
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary) / "artifacts"
+            self.assertEqual(self.run_pipeline("first", artifacts=artifacts)[0], 0)
+            self.assertEqual(self.run_pipeline("second", artifacts=artifacts, mode="force-retrain")[0], 0)
+            path, manifest = self.release_manifest(artifacts, "release-first")
+            for key in (
+                "deployment_eligible", "database_write_allowed", "allowed_score_splits",
+                "operational_role", "evidence_status", "promotion_basis",
+                "scientific_superiority_claim", "model_contract_hash",
+            ):
+                del manifest[key]
+            manifest.update(
+                schema_version="model-release.v1",
+                production_model_status="incumbent_production",
+                random_forest_b_status="validation_release_candidate",
+            )
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            success_path = path.with_name("release.success.json")
+            success = json.loads(success_path.read_text(encoding="utf-8"))
+            success.update(
+                schema_version="model-release.v1",
+                manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+            success_path.write_text(json.dumps(success), encoding="utf-8")
+
+            code, report = self.run_pipeline("undo", artifacts=artifacts, mode="rollback")
+            self.assertEqual((code, report.outcome), (0, "ROLLED_BACK_RELEASE"), report.details)
+            self.assertEqual(report.active_release_id, "release-first")
+
+    def test_a_champion_of_another_model_type_is_never_scored(self):
+        champion = self.pipeline.load_active_release_pointer(self.artifacts)["current_release"]
+        with tempfile.TemporaryDirectory() as temporary:
+            model_dir = Path(temporary)
+            (model_dir / "model.manifest.json").write_text(
+                json.dumps({"model_type": "xgboost.sklearn.XGBClassifier"}), encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "champion_model_type_unsupported"):
+                self.pipeline._score_snapshot_with_champion_release(
+                    self.artifacts / "feature_snapshot_m2" / "snapshot.parquet",
+                    {**champion, "model_dir": str(model_dir)},
+                    model_dir / "batch" / "predictions.parquet", run_id="xgb",
+                )
+
+    def test_a_report_without_database_permission_is_never_written(self):
+        report = SimpleNamespace(status="ok", database_write_allowed=False)
+        with self.assertRaisesRegex(ValueError, "prediction_store_candidate_release_forbidden"):
+            self.pipeline._maybe_write_to_database(report, "candidate", "postgresql://unused")
 
     def test_failed_scoring_of_a_challenger_keeps_the_champion(self):
         before = self.pointer(), self.canonical_snapshot()
