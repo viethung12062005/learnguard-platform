@@ -9,7 +9,10 @@ import threading
 import time
 import unittest
 
-from tests.demo import test_demo_sh as base
+try:
+    from tests.demo import test_demo_sh as base
+except ImportError:  # `unittest discover -s tests/demo` puts only this directory on sys.path
+    import test_demo_sh as base
 
 DEMO_SCRIPT = base.DEMO_SCRIPT
 _write_executable = base._write_executable
