@@ -1,59 +1,192 @@
 name: Bump upstream source pins
+
 on:
   schedule:
-    - cron: '17 3 * * 1'
+    - cron: '*/15 * * * *'
   workflow_dispatch:
+  repository_dispatch:
+    types:
+      - upstream-updated
+
 permissions:
   contents: read
+
+concurrency:
+  group: bump-sources
+  cancel-in-progress: false
+
 jobs:
   bump:
+    name: Poll upstream and bump sources
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
+      actions: write
     env:
       GH_TOKEN: ${{ github.token }}
+      FROZEN_COMPONENTS: ${{ vars.FROZEN_COMPONENTS || 'ml' }}
+      ROLLING_BRANCH: release/bump-sources-auto
+      PR_TITLE: 'chore(release): bump upstream sources (auto)'
     steps:
-      - uses: actions/checkout@v4
-      - name: Update source pins
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: python3 -m pip install --quiet pyyaml
+
+      - name: Poll upstream and update sources.yaml
+        id: bump
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet pyyaml
-          python3 - <<'PY'
-          import json, re, subprocess
-          from pathlib import Path
-          import yaml
-          path = Path('deploy/releases/sources.yaml')
-          text = path.read_text()
-          sources = yaml.safe_load(text)['components']
-          for component in ('api', 'ml', 'fe'):
-              repo = sources[component]['repo']
-              if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
-                  raise SystemExit('Invalid repository')
-              metadata = json.loads(subprocess.check_output(['gh', 'api', f'repos/{repo}']))
-              branch = metadata['default_branch']
-              sha = subprocess.check_output(['gh', 'api', f'repos/{repo}/commits/{branch}', '--jq', '.sha'], text=True).strip()
-              if not re.fullmatch(r'[0-9a-f]{40}', sha):
-                  raise SystemExit('Invalid commit SHA')
-              pattern = r'(?m)^(  ' + re.escape(component) + r':\n(?:    .*\n)*?    ref: )"[0-9a-f]{40}"'
-              text, count = re.subn(pattern, lambda m: m.group(1) + '"' + sha + '"', text, count=1)
-              if count != 1:
-                  raise SystemExit(f'Could not update {component}')
-          path.write_text(text)
-          PY
-      - name: Open review PR
-        run: |
-          set -euo pipefail
+          plan_json="$(python3 scripts/ci/bump_sources.py)"
+          printf '%s\n' "$plan_json"
+
           if git diff --quiet -- deploy/releases/sources.yaml; then
-            echo 'Upstream pins are current.'
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No upstream source pin changes."
             exit 0
           fi
-          branch="release/bump-sources-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "body<<EOF_PR_BODY"
+            python3 - "$plan_json" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          lines = [
+              "Automated upstream source pin bump triggered by `bump-sources.yml`.",
+              "",
+              "| Component | Old | New |",
+              "| --- | --- | --- |",
+          ]
+          for item in data.get("changed", []):
+              lines.append(f"| `{item['component']}` | `{item['old']}` | `{item['new']}` |")
+          skipped = data.get("skipped", [])
+          if skipped:
+              lines.extend(["", "Skipped components:"])
+              for item in skipped:
+                  lines.append(f"- `{item['component']}`: {item['reason']}")
+          print("\n".join(lines))
+          PY
+            echo "EOF_PR_BODY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Push rolling branch and create or update PR
+        id: pr
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          PR_BODY: ${{ steps.bump.outputs.body }}
+        run: |
+          set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git checkout -b "$branch"
+          git checkout -B "$ROLLING_BRANCH"
           git add deploy/releases/sources.yaml
-          git commit -m 'chore(release): bump upstream sources'
-          git push origin "$branch"
-          gh pr create --base main --head "$branch" --title 'chore(release): bump upstream sources' --body 'Review the upstream commit changes before merging and deploying.'
+          git commit -m "$PR_TITLE"
+          head_sha="$(git rev-parse HEAD)"
+          # Do not re-push identical content: a new commit would restart the PR checks every 15 minutes.
+          remote_tree=""
+          if git fetch --quiet origin "$ROLLING_BRANCH" 2>/dev/null; then
+            remote_tree="$(git rev-parse 'FETCH_HEAD^{tree}')"
+          fi
+          if [ -n "$remote_tree" ] && [ "$remote_tree" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+            head_sha="$(git rev-parse FETCH_HEAD)"
+            echo "Rolling branch already has this bump (${head_sha}); not pushing again."
+          else
+            git push --force origin "$ROLLING_BRANCH"
+          fi
+
+          pr_number="$(gh pr list --base main --head "$ROLLING_BRANCH" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$pr_number" ]; then
+            gh pr edit "$pr_number" --title "$PR_TITLE" --body "$PR_BODY"
+            echo "Updated existing PR #${pr_number}."
+          else
+            pr_url="$(gh pr create --base main --head "$ROLLING_BRANCH" --title "$PR_TITLE" --body "$PR_BODY")"
+            pr_number="$(gh pr view "$pr_url" --json number --jq '.number')"
+            echo "Created PR #${pr_number} (${pr_url})."
+          fi
+
+          echo "number=${pr_number}" >> "$GITHUB_OUTPUT"
+          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for PR checks, auto-merge, and trigger release
+        if: steps.bump.outputs.changed == 'true' && vars.AUTO_MERGE_BUMPS != 'false'
+        timeout-minutes: 45
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+
+          # Every one of these must exist on the PR head and succeed before anything is merged:
+          # a partial set (e.g. only the fast L1 job) must never be enough.
+          required=(
+            "L1 Guardrails: Shell, Ruff, Compose & Manifests"
+            "L2-L5 Gates: Contracts, Behavioral (MFT/INV/DIR) & Drift Retraining"
+            "Build & scan (api, arm64)"
+            "Build & scan (fe, arm64)"
+            "Build & scan (ml, arm64)"
+          )
+          names_on_head() {
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" --jq '.check_runs[].name' | sort -u
+          }
+
+          # Wait up to 10 minutes for the whole required set to register on the PR head SHA.
+          all_present=0
+          for _ in $(seq 1 40); do
+            present="$(names_on_head)"
+            missing=0
+            for name in "${required[@]}"; do
+              grep -qxF "$name" <<<"$present" || missing=1
+            done
+            if [ "$missing" -eq 0 ]; then
+              all_present=1
+              break
+            fi
+            sleep 15
+          done
+
+          if [ "$all_present" -ne 1 ]; then
+            msg="Required CI checks did not all appear for PR #${PR_NUMBER} (${HEAD_SHA}) within 10 minutes; skipping auto-merge."
+            echo "::warning::${msg}"
+            printf '\n> %s\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          verified=0
+          if gh pr checks "$PR_NUMBER" --watch --fail-fast; then
+            # Re-read the final result of each required check on exactly this commit.
+            verified=1
+            runs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs")"
+            for name in "${required[@]}"; do
+              concl="$(jq -r --arg n "$name" '[.check_runs[] | select(.name == $n)] | sort_by(.completed_at) | last | .conclusion // "missing"' <<<"$runs")"
+              if [ "$concl" != "success" ]; then
+                verified=0
+                echo "::warning::Required check '${name}' is '${concl}'."
+              fi
+            done
+          fi
+
+          if [ "$verified" -eq 1 ]; then
+            # Merge exactly the commit that was verified; fail if the branch moved meanwhile.
+            gh pr merge "$PR_NUMBER" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+            gh workflow run release-oci.yml --ref main -f deploy=true
+            printf '\nAuto-merged PR #%s and dispatched %s (%s).\n' "$PR_NUMBER" "\`release-oci.yml\`" "\`deploy=true\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # shellcheck disable=SC2016
+            failed_checks="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" \
+              --jq '[.check_runs[] | select(.status == "completed" and (.conclusion != "success" and .conclusion != "skipped" and .conclusion != "neutral")) | "- `\(.name)`: `\(.conclusion)` (\(.html_url))"] | join("\n")')"
+            if [ -z "$failed_checks" ]; then
+              failed_checks="- One or more PR checks failed. See the Checks tab on this PR for details."
+            fi
+            comment_body="$(printf 'Auto-merge skipped because CI checks failed on %s:\n\n%s\n\nLeaving this PR open for investigation.' "\`${HEAD_SHA}\`" "$failed_checks")"
+            gh pr comment "$PR_NUMBER" --body "$comment_body"
+            printf '\nAuto-merge skipped for PR #%s due to failing checks.\n' "$PR_NUMBER" >> "$GITHUB_STEP_SUMMARY"
+          fi
