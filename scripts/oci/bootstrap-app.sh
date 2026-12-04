@@ -7,7 +7,7 @@
 #
 # Phases:
 #   env  Create .env from the template ONLY if absent (secrets via init-prod-secrets.sh,
-#        never rotated on an existing DB volume). Then enforce:
+#        never rotated on an existing DB volume), generate missing MLOps/demo secrets. Then enforce:
 #          CORS_ORIGINS=https://<host>   SERVER_NAME=<host>
 #          LLM_FALLBACK_MODEL=  LLM_FALLBACK_API_BASE=   (Ollama fallback disabled)
 #          LLM_API_KEY: kept if already set; a REPLACE_WITH_* placeholder is blanked so the
@@ -140,8 +140,8 @@ phase_mlops_env() (
   fi
 
   allow_cidrs="$(get_kv MLOPS_ALLOW_CIDRS "${ENV_FILE}")"
+  local rules=""
   if [[ -n "${allow_cidrs}" ]]; then
-    local rules=""
     local IFS=,
     for cidr in ${allow_cidrs}; do
       cidr="${cidr//[[:space:]]/}"
@@ -153,8 +153,11 @@ phase_mlops_env() (
       rules+="deny all;"$'\n'
       "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${allowlist_file}" <<< "${rules}"
     fi
-  elif [[ -f "${allowlist_file}" ]]; then
-    rm -f "${allowlist_file}"
+  fi
+  # The compose bind mount needs the file even when the allow-list is off.
+  if [[ -z "${rules:-}" ]]; then
+    "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${allowlist_file}" \
+      <<< "# MLOPS_ALLOW_CIDRS is empty: no IP restriction."
   fi
 
   data_root="$(get_kv LG_DATA_ROOT "${ENV_FILE}")"
@@ -162,6 +165,10 @@ phase_mlops_env() (
   "${SUDO[@]}" install -d -m 0750 -o 10001 -g 10001 "${data_root}/mlflow" "${data_root}/mlflow/artifacts"
   "${SUDO[@]}" install -d -m 0750 -o 472 -g 472 "${data_root}/grafana"
   "${SUDO[@]}" install -d -m 0750 -o 65534 -g 65534 "${data_root}/prometheus" "${data_root}/alertmanager"
+  # db-stats writes, ml-exporter (same uid) reads.
+  "${SUDO[@]}" install -d -m 0755 -o 10001 -g 10001 "${data_root}/mlops-dbstats"
+  # Written on the VM by scripts/oci/ml-incident-vm.sh record; world-readable for ml-exporter.
+  "${SUDO[@]}" install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "${data_root}/incidents"
 )
 
 phase_demo_env() (
@@ -248,15 +255,10 @@ phase_env() {
   done < "${ENV_FILE}"
   [[ "${#bad[@]}" -eq 0 ]] || die "Unresolved placeholder(s) in .env: ${bad[*]}"
   phase_app_accounts
-  local mlops_on demo_on
-  mlops_on="$(get_kv ENABLE_MLOPS "${ENV_FILE}")"
-  demo_on="$(get_kv ENABLE_DEMO "${ENV_FILE}")"
-  if [[ "${mlops_on}" == "true" || "${demo_on}" == "true" ]]; then
-    phase_mlops_env
-  fi
-  if [[ "${demo_on}" == "true" ]]; then
-    phase_demo_env
-  fi
+  # Always generate missing MLOps/Airflow/demo secrets and files: demo.sh up and a later
+  # ENABLE_* switch need them. Existing values are never changed; nothing is started here.
+  phase_mlops_env
+  phase_demo_env
   log "env phase done."
 }
 
