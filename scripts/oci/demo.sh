@@ -292,8 +292,10 @@ case "$action" in
       exit 1
     fi
     "${compose[@]}" build airflow-scheduler
+    # Root runs the seed container below; fetch the image with this user's registry login.
+    docker image inspect "$ml_image" >/dev/null 2>&1 || docker pull "$ml_image"
     lock_ml
-    "${SUDO[@]}" bash "$repo/airflow/config/seed_demo.sh" "$LG_DATA_ROOT"
+    "${SUDO[@]}" bash "$repo/airflow/config/seed_demo.sh" dirs "$LG_DATA_ROOT"
     LG_DEMO_ML_WRITER_PASSWORD="$("${compose[@]}" config --format json |
       jq -er '.services["airflow-scheduler"].environment.LG_DEMO_ML_WRITER_PASSWORD | select(length > 0)')"
     export LG_DEMO_ML_WRITER_PASSWORD
@@ -307,6 +309,11 @@ case "$action" in
 ALTER ROLE airflow PASSWORD :'metadata_pw';
 SQL
     "${compose[@]}" up -d --no-recreate --no-deps "${mlops_services[@]}"
+    # Both trackers must answer before the seed run logs its champion.
+    "${compose[@]}" up -d --no-recreate --no-deps --wait mlflow mlflow-demo-registry
+    cutoff_day="$(get_env LEARNGUARD_CUTOFF_DAY)"
+    "${SUDO[@]}" env "LEARNGUARD_CUTOFF_DAY=${cutoff_day:-27}" \
+      bash "$repo/airflow/config/seed_demo.sh" ensure "$LG_DATA_ROOT" "$ml_image" "$repo"
     "${compose[@]}" up -d "${demo_services[@]}"
     exec {ml_lock_fd}>&-
     printf '[demo] Up requested log=%s\n' "$log" >&3
