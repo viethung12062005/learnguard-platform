@@ -145,7 +145,7 @@ Cả production (`scripts/oci/run-ml.sh`) lẫn Airflow worker (`airflow/config/
 
 | Thành phần | Cơ chế giới hạn đã cấu hình | Nguồn trong mã |
 | --- | --- | --- |
-| **Kafka** | Broker `24h`, tối đa `512 MiB`/partition (`KAFKA_LOG_RETENTION_BYTES=536870912`), segment `32 MiB`, roll `1h`; topic `lg.vle.events`/`lg.registrations`/`lg.vle.events.dlq` `24h`, `lg.pipeline.events` `7d`. | `deploy/digitalocean/docker-compose.demo-stream.yml`, `deploy/streaming/topics.sh` |
+| **Kafka** | Broker `24h`, tối đa `512 MiB`/partition (`KAFKA_LOG_RETENTION_BYTES=536870912`), segment `32 MiB`, roll `1h`; cả bốn topic giữ mặc định `7d` (`DEMO_TOPIC_RETENTION_MS`, `DEMO_PIPELINE_RETENTION_MS`). | `deploy/digitalocean/docker-compose.demo-stream.yml`, `deploy/streaming/topics.sh` |
 | **Prometheus** | `--storage.tsdb.retention.time=30d` **và** `--storage.tsdb.retention.size=5GB`. | `deploy/digitalocean/docker-compose.mlops.yml` |
 | **Lượt chạy demo & log Airflow** | Task `cleanup_old_runs` sau mỗi chu kỳ 6 giờ: giữ tối đa `20` lượt gần nhất (`LG_DEMO_KEEP_RUNS`) trong `lake/`, `oulad_sim/`, `artifacts-demo/{data-quality,demo-notifications}` và xóa log `/opt/airflow/logs` cũ hơn `14` ngày (`LG_AIRFLOW_LOG_RETENTION_DAYS`). | `airflow/dags/lg_demo_schedule.py` |
 | **Log container Docker** | `json-file` với `max-size: "10m"`, `max-file: "5"` (tối đa 50 MiB/container) ở cả `/etc/docker/daemon.json` và từng file Compose. | `scripts/oci/provision-vm.sh`, `infra/oci/cloud-init.yaml`, `deploy/digitalocean/docker-compose.*.yml` |

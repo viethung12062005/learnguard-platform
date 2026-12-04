@@ -1,6 +1,6 @@
 # Kịch bản quay drift và retrain (180 giây)
 
-Dành cho người dẫn video. Thời gian dưới đây là phân bổ cảnh, không phải thời gian chạy hệ thống. Dữ liệu OULAD được phát lại theo tuần và chủ động chèn drift; phát hiện, cách ly và quyết định là cơ chế thật. Demo dùng `artifacts-demo`, cơ sở `learnguard_demo` và experiment `learnguard-demo`, tách khỏi ứng dụng và champion production. Kỳ vọng vận hành là stack chạy liên tục và lịch Airflow xoay vòng năm kịch bản; **nhánh mã này chưa chứng minh lịch đó**: DAG demo đặt `schedule=None`. Xác nhận lịch ngoài DAG trên VM trước khi nói đã có lịch.
+Dành cho người dẫn video. Thời gian dưới đây là phân bổ cảnh, không phải thời gian chạy hệ thống. Dữ liệu OULAD được phát lại theo tuần và chủ động chèn drift; phát hiện, cách ly và quyết định là cơ chế thật. Demo dùng `artifacts-demo`, cơ sở `learnguard_demo` và experiment `learnguard-demo`, tách khỏi ứng dụng và champion production. Stack chạy liên tục và DAG `learnguard_demo_scheduler` xoay vòng năm kịch bản mỗi 6 giờ (DAG `learnguard_drift_retrain` tự nó đặt `schedule=None`). Xác nhận lịch đã chạy trên VM trước khi nói.
 
 ## Chuẩn bị trước khi quay
 
@@ -46,7 +46,7 @@ Lấy DAG run ID từ dòng `Scheduled ... id=...`; trong Airflow chọn DAG và
 | ML task | `timeout=3600` và `execution_timeout` 1 giờ; không phải thời gian chạy thực tế. |
 | Retry mặc định DAG | 1 retry, cách 20 giây; ML task đặt `retries=0`. |
 | Tracking MLflow | Metadata 8 giây, upload mặc định 60 giây, finalize 8 giây; upload có thể cấu hình. |
-| Phát lại, chờ lịch, huấn luyện, UI, chuyển tab, scrape và hiển thị alert | đo khi tập dượt; lịch xoay vòng chưa thấy trong DAG này. |
+| Phát lại, chờ lịch, huấn luyện, UI, chuyển tab, scrape và hiển thị alert | đo khi tập dượt. |
 
 ## Sự cố trong lúc quay
 
