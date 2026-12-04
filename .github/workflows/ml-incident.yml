@@ -129,7 +129,7 @@ jobs:
             gh workflow run ml-incident.yml --repo "$GITHUB_REPOSITORY" --ref main \
               -f kind="$kind" -f scope="$scope" -f severity="$severity" -f fingerprint="$fingerprint" -f scenario=none
           done < <(jq -r '.[] | [.kind, .scope, .severity, .fingerprint] | @tsv' evidence/new.json)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always() && steps.oci.outputs.configured == 'true'
         with:
           name: incident-poll-${{ github.run_id }}-${{ github.run_attempt }}
@@ -168,7 +168,7 @@ jobs:
             echo "### Demo replay (simulated OULAD data, scope=demo)"
             echo "Scenario: \`$SCENARIO\`, run ID: \`demo-gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\`"
           } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: demo-replay-${{ github.run_id }}-${{ github.run_attempt }}
@@ -252,7 +252,7 @@ jobs:
           bash scripts/oci/ml-incident-vm.sh summary "Diagnosis" evidence/diagnose.json >> "$GITHUB_STEP_SUMMARY"
           (( rc == 0 )) || exit "$rc"
           jq -er '"plan=\(.plan)", "gated=\(.gated)"' evidence/diagnose.json >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: incident-diagnose-${{ github.run_id }}-${{ github.run_attempt }}
@@ -299,7 +299,7 @@ jobs:
           bash scripts/oci/ml-incident-vm.sh summary "Remediation" evidence/remediate.json >> "$GITHUB_STEP_SUMMARY"
           jq -r '"result=\(.result)"' evidence/remediate.json >> "$GITHUB_OUTPUT" 2>/dev/null || true
           exit "$rc"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: incident-remediate-${{ github.run_id }}-${{ github.run_attempt }}
@@ -343,7 +343,7 @@ jobs:
           bash scripts/oci/ml-incident-vm.sh summary "Verification" evidence/verify.json >> "$GITHUB_STEP_SUMMARY"
           jq -r '"rollback_needed=\(.rollback_needed)"' evidence/verify.json >> "$GITHUB_OUTPUT" 2>/dev/null || true
           exit "$rc"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: incident-verify-${{ github.run_id }}-${{ github.run_attempt }}
@@ -385,7 +385,7 @@ jobs:
           bash scripts/oci/ml-incident-vm.sh remote evidence/rollback.json 3600 "${args[@]}" || rc=$?
           bash scripts/oci/ml-incident-vm.sh summary "Rollback" evidence/rollback.json >> "$GITHUB_STEP_SUMMARY"
           exit "$rc"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: incident-rollback-${{ github.run_id }}-${{ github.run_attempt }}
@@ -445,7 +445,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           bash scripts/oci/ml-incident-vm.sh remote evidence/record.json 600 \
             record "$KIND" "$SCOPE" "$RUN_ID" "$GITHUB_RUN_ID" "$conclusion" "$duration"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: incident-record-${{ github.run_id }}-${{ github.run_attempt }}

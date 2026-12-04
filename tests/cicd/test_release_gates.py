@@ -109,6 +109,34 @@ class DeployScriptTest(unittest.TestCase):
                 self.assertEqual(len(ups), 1, self.calls())
                 self.assertEqual(ups[0].endswith("cadvisor db-stats alert-relay"), expected, ups[0])
 
+    def test_rollback_restarts_declared_alert_services(self) -> None:
+        rollback = self.deploy.with_name("rollback-do.sh")
+        shutil.copy(ROOT / "scripts" / "cd" / "rollback-do.sh", rollback)
+        self.env_file.write_text(self.env_file.read_text(encoding="utf-8") + "ENABLE_MLOPS=true\n",
+                                 encoding="utf-8")
+        self.seed_last_good()
+        self.last_good.write_text(f"LG_API_IMAGE={OLD}\nLG_FE_IMAGE={OLD}\n", encoding="utf-8")
+        for declared, expected in (("api db-stats alert-relay", True), ("api", False)):
+            with self.subTest(declared=declared):
+                (self.tmp / "calls.log").unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["bash", str(rollback), "--compose-dir", str(self.compose)],
+                    env={"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+                         "STUB_LOG": str(self.tmp / "calls.log"), "STUB_SERVICES": declared},
+                    capture_output=True, text=True, timeout=60, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                ups = [line for line in self.calls().splitlines() if "--no-recreate --no-deps" in line]
+                self.assertEqual(len(ups), 1, self.calls())
+                self.assertEqual(ups[0].endswith("cadvisor db-stats alert-relay"), expected, ups[0])
+
+    def test_alert_services_exist_in_the_compose_overlay(self) -> None:
+        compose = yaml.safe_load(
+            (ROOT / "deploy" / "digitalocean" / "docker-compose.mlops.yml").read_text(encoding="utf-8"))
+        for name in ("db-stats", "alert-relay"):
+            self.assertIn("mlops", compose["services"][name]["profiles"])
+            self.assertEqual(compose["services"][name]["container_name"], f"lg-{name}")
+
     def test_run_deploy_promotes_only_after_https(self) -> None:
         script = ROOT / "scripts" / "oci" / "run-deploy.sh"
         text = script.read_text(encoding="utf-8")

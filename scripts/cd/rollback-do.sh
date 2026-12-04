@@ -130,7 +130,16 @@ fi
 
 # Best-effort: keep always-on MLOps/demo stacks running after a core rollback without failing rollback itself.
 if [[ "${MLOPS_ON}" == "true" ]]; then
-  "${COMPOSE_CMD[@]}" up -d --no-recreate --no-deps mlflow ml-exporter prometheus alertmanager grafana node-exporter cadvisor \
+  MLOPS_SERVICES=(mlflow ml-exporter prometheus alertmanager grafana node-exporter cadvisor)
+  # --no-deps below: name the observability helper services when the compose files declare them.
+  DECLARED_SERVICES="$("${COMPOSE_CMD[@]}" config --services)" \
+    || log "WARNING: Could not list compose services; alert helpers may stay down."
+  for svc in db-stats alert-relay; do
+    if grep -qx -- "${svc}" <<<"${DECLARED_SERVICES}"; then
+      MLOPS_SERVICES+=("${svc}")
+    fi
+  done
+  "${COMPOSE_CMD[@]}" up -d --no-recreate --no-deps "${MLOPS_SERVICES[@]}" \
     || log "WARNING: Best-effort MLOps restart after rollback had warnings."
 fi
 if [[ "${DEMO_ON}" == "true" && -x "${PLATFORM_ROOT}/scripts/oci/demo.sh" ]]; then
