@@ -97,7 +97,7 @@ Chạy `/opt/learnguard/scripts/oci/demo.sh doctor` (chỉ đọc, không sửa 
 
 | Luồng | Bộ lập lịch | Phạm vi dữ liệu | Trạng thái mặc định |
 | --- | --- | --- | --- |
-| **Production ML batch** | systemd `learnguard-ml-batch.timer` (thứ Hai 06:30 UTC, `infra/oci/cloud-init.yaml`) | `oulad/`, `artifacts/`, DB `learnguard`, MLflow `learnguard-early-warning` | **Bật** |
+| **Production drift detection** | systemd `learnguard-ml-batch.timer` (thứ Hai 06:30 UTC, `infra/oci/cloud-init.yaml`) | `oulad/`, `artifacts/drift-reports/`, DB `learnguard` | **Bật** |
 | **Airflow production DAG** | `learnguard_weekly_batch` | `oulad/`, `artifacts/`, DB `learnguard` | **Luôn Paused** (`airflow/config/init.sh` ép pause mỗi lần init) |
 | **Demo xoay vòng 6 giờ** | Airflow `learnguard_demo_scheduler` -> `learnguard_drift_retrain` | `oulad_sim/`, `artifacts-demo/`, DB `learnguard_demo`, MLflow `learnguard-demo` | **Bật** (`demo_schedule_enabled=true`) |
 

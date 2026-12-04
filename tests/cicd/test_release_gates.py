@@ -376,9 +376,20 @@ class WorkflowGateTest(unittest.TestCase):
     def load(self, name: str) -> dict:
         return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
 
-    def test_weekly_ml_timer_takes_the_shared_lock(self) -> None:
-        text = (ROOT / "infra" / "oci" / "cloud-init.yaml").read_text(encoding="utf-8")
-        self.assertRegex(text, r"ExecStart=/usr/bin/flock [^\n]*/opt/learnguard/\.ml\.lock [^\n]*ml-worker")
+    def test_weekly_ml_timer_runs_detection_only_with_the_shared_lock(self) -> None:
+        cloud_init = ROOT / "infra" / "oci" / "cloud-init.yaml"
+        files = yaml.safe_load(cloud_init.read_text(encoding="utf-8"))["write_files"]
+        service = next(
+            entry["content"] for entry in files
+            if entry["path"] == "/etc/systemd/system/learnguard-ml-batch.service"
+        )
+        exec_start = [line for line in service.splitlines() if line.startswith("ExecStart=")]
+        self.assertEqual(
+            exec_start,
+            ["ExecStart=/opt/learnguard/scripts/oci/run-ml.sh --mode detect-only --no-deps --wait-for-lock"],
+        )
+        runbook = (ROOT / "runbooks" / "ml-incident.md").read_text(encoding="utf-8")
+        self.assertIn(exec_start[0], runbook)
         # Editing cloud-init must never replace the running VM.
         main_tf = (ROOT / "infra" / "oci" / "main.tf").read_text(encoding="utf-8")
         self.assertRegex(main_tf, r"ignore_changes\s*=\s*\[metadata")

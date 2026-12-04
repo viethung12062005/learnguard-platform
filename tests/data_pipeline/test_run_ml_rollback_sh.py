@@ -1,4 +1,4 @@
-"""`run-ml.sh --mode rollback` with a stub Docker daemon."""
+"""OCI ML runner checks with a stub Docker daemon."""
 
 import os
 import subprocess
@@ -11,7 +11,10 @@ RUN_ML = REPO_ROOT / "scripts" / "oci" / "run-ml.sh"
 
 DOCKER_STUB = r"""#!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_LOG"
-if [[ "$*" == *"run --rm ml-worker"* ]]; then
+if [[ "$1" == inspect ]]; then
+  echo running/healthy
+fi
+if [[ "$*" == *"run --rm ml-worker --mode rollback"* ]]; then
   [[ "${STUB_FAIL:-}" != true ]] || exit 1
   echo '{"current_release":{"release_id":"release-old"}}' > "$LG_BASE/data/artifacts/model-releases/active_release.json"
 fi
@@ -54,6 +57,31 @@ class RunMlRollbackTest(unittest.TestCase):
         calls = self.log.read_text(encoding="utf-8")
         self.assertIn("run --rm ml-worker --mode rollback --target-release-id release-old", calls)
         self.assertIn("docker-compose.mlops.yml", calls)
+
+    def test_scheduled_detection_waits_on_the_shared_lock_and_keeps_services_running(self):
+        base = Path(self.env["LG_BASE"])
+        dataset = base / "data" / "oulad"
+        dataset.mkdir()
+        for name in (
+            "assessments", "courses", "studentAssessment", "studentInfo",
+            "studentRegistration", "studentVle", "vle",
+        ):
+            (dataset / f"{name}.csv").write_text("data", encoding="utf-8")
+        flock = self.log.parent / "bin" / "flock"
+        flock.write_text(
+            '#!/usr/bin/env bash\nprintf "flock %s\\n" "$*" >> "$STUB_LOG"\n'
+            'readlink /proc/self/fd/9 >> "$STUB_LOG"\n',
+            encoding="utf-8",
+        )
+        flock.chmod(0o755)
+
+        result = self.run_ml("--mode", "detect-only", "--no-deps", "--wait-for-lock")
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        calls = self.log.read_text(encoding="utf-8")
+        self.assertTrue(calls.startswith(f"flock -w 3600 -E 75 9\n{base}/.ml.lock\n"), calls)
+        self.assertIn("run --rm --no-deps ml-worker --mode detect-only", calls)
+        self.assertNotIn(" up ", calls)
 
     def test_worker_failure_is_reported(self):
         result = self.run_ml("--mode", "rollback", "--approved", STUB_FAIL="true")

@@ -1,5 +1,6 @@
 """The simulator-seeded demo champion must understand the replays it scores."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -55,8 +56,12 @@ class DemoChampionReplayTest(unittest.TestCase):
 
     def test_gradual_replay_recommends_retraining_instead_of_quarantining(self):
         code, report = self.run_replay("gradual_covariate_drift", "gradual", mode="detect-only")
-        self.assertEqual(code, 0, report.details)
-        self.assertEqual(report.drift_decision, "DRIFT_RETRAIN_RECOMMENDED")
+        self.assertEqual((code, report.outcome), (0, "DETECT_ONLY_COMPLETED"), report.details)
+        drift_path = self.artifacts / "drift-reports" / report.run_id / "drift_report.json"
+        drift = json.loads(drift_path.read_text(encoding="utf-8"))
+        self.assertEqual(drift["decision"], "DRIFT_RETRAIN_RECOMMENDED")
+        self.assertIs(drift["ground_truth_available"], True)
+        self.assertEqual(self.pointer.read_bytes(), self.seed_pointer)
 
 
 if __name__ == "__main__":

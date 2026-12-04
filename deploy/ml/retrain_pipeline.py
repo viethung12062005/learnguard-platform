@@ -942,6 +942,8 @@ def run_continual_pipeline(
                 "drift_status": drift.decision if drift else (report.drift_decision if report else None),
                 "max_psi": max_psi if max_psi is not None and math.isfinite(max_psi) else None,
                 "champion_version": None,
+                "champion_release_id": report.active_release_id if report and normalized_mode == "rollback" else None,
+                "rolled_back_from": report.previous_release_id if report and normalized_mode == "rollback" else None,
                 "challenger_version": emitted.challenger_version,
                 "mlflow_run_id": None,
                 "labels": "pending" if labels_pending else "available",
@@ -953,8 +955,9 @@ def run_continual_pipeline(
             current_release = pointer.get("current_release")
             if isinstance(current_release, dict):
                 record["champion_version"] = current_release.get("model_version")
-                if normalized_mode == "rollback":
+                if normalized_mode == "rollback" and not record["champion_release_id"]:
                     record["champion_release_id"] = current_release.get("release_id")
+                if normalized_mode == "rollback" and not record["rolled_back_from"]:
                     record["rolled_back_from"] = current_release.get("rolled_back_from")
             if os.environ.get("MLFLOW_TRACKING_URI"):
                 record["mlflow_run_id"] = _publish_run_tracking(

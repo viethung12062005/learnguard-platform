@@ -341,6 +341,25 @@ class VmActionTest(Base):
         self.assertEqual((rolled["result"], rolled["champion"]), ("rolled_back", "release-old"))
         self.assertIn("run-ml --mode rollback --approved --target-release-id release-old", self.calls())
 
+    def test_retry_preserves_first_champion_after_failed_promotion(self) -> None:
+        self.drift(True)
+        first = self.run_script("remediate", "data_drift", "prod", "r1", "--approved",
+                                STUB_NEW_CHAMPION="release-new", STUB_ML_RC="1")
+        self.assertEqual(first.returncode, 1)
+        retried = self.ok_json("remediate", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual(retried["champion_before"], "release-old")
+        rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual(rolled["champion"], "release-old")
+
+    def test_invalid_checkpoint_fails_closed(self) -> None:
+        self.drift(True)
+        state = self.data / "incidents" / "state" / "data_drift-prod-r1.json"
+        self.write(state, {"action": "retrain"})
+        result = self.run_script("remediate", "data_drift", "prod", "r1", "--approved")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("run-ml", self.calls())
+        self.assertEqual(json.loads(state.read_text()), {"action": "retrain"})
+
     def test_healthy_hold_verifies_without_rollback(self) -> None:
         self.ok_json("remediate", "data_quarantine", "prod", "r1")
         result = self.ok_json("verify", "data_quarantine", "prod")

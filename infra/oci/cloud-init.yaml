@@ -58,7 +58,7 @@ write_files:
     permissions: "0644"
     content: |
       [Unit]
-      Description=LearnGuard Weekly Drift Detection & Continual Retraining Pipeline
+      Description=LearnGuard Weekly Drift Detection
       After=docker.service
       Requires=docker.service
 
@@ -66,8 +66,8 @@ write_files:
       Type=oneshot
       User=lgops
       WorkingDirectory=/opt/learnguard/deploy/digitalocean
-      # Shares /opt/learnguard/.ml.lock with run-ml.sh, demo.sh and incident rollback (waits up to 1 h).
-      ExecStart=/usr/bin/flock -w 3600 -E 75 /opt/learnguard/.ml.lock /usr/bin/docker compose -f docker-compose.prod.yml --profile batch run --rm ml-worker --mode auto
+      # run-ml.sh waits up to one hour for the shared /opt/learnguard/.ml.lock.
+      ExecStart=/opt/learnguard/scripts/oci/run-ml.sh --mode detect-only --no-deps --wait-for-lock
       StandardOutput=journal
       StandardError=journal
 
@@ -75,7 +75,7 @@ write_files:
     permissions: "0644"
     content: |
       [Unit]
-      Description=Run LearnGuard Drift & Retraining Pipeline every Monday at 06:30 UTC
+      Description=Run LearnGuard Drift Detection every Monday at 06:30 UTC
 
       [Timer]
       OnCalendar=Mon *-*-* 06:30:00

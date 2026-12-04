@@ -100,12 +100,21 @@ If the TLS phase or the HTTPS check of a deploy fails, `run-deploy.sh` restores 
 | No JSON result from the VM | Check that the instance is running and the Run Command plugin is active; read the uploaded transcript |
 | `rollback_failed` | Follow `runbooks/drift-and-retraining-runbook.md` and restore the champion by hand |
 
-Known gap: the weekly ML timer takes `/opt/learnguard/.ml.lock` only on VMs created from the current `infra/oci/cloud-init.yaml`. Terraform ignores `metadata` changes, so an existing VM keeps the old unit until an operator adds the lock there:
+## Update the weekly drift timer on an existing OCI VM
+
+Terraform ignores instance metadata changes. After deploying the release containing `run-ml.sh --wait-for-lock` through the approved production workflow, run these commands in an operator shell on the VM. The timer publishes drift reports for alerting when a baseline snapshot is available. It requires healthy PostgreSQL. On a fresh VM without a baseline, use the approval-gated `ml-oci.yml` workflow to bootstrap a champion. Production incident retraining and promotion require approval in the GitHub `production` environment.
 
 ```bash
-sudo sed -i 's#^ExecStart=/usr/bin/docker compose#ExecStart=/usr/bin/flock -w 3600 -E 75 /opt/learnguard/.ml.lock /usr/bin/docker compose#' /etc/systemd/system/learnguard-ml-batch.service
+sudo sed -i \
+  -e 's|^Description=.*|Description=LearnGuard Weekly Drift Detection|' \
+  -e 's|^ExecStart=.*|ExecStart=/opt/learnguard/scripts/oci/run-ml.sh --mode detect-only --no-deps --wait-for-lock|' \
+  /etc/systemd/system/learnguard-ml-batch.service
+sudo sed -i \
+  's|^Description=.*|Description=Run LearnGuard Drift Detection every Monday at 06:30 UTC|' \
+  /etc/systemd/system/learnguard-ml-batch.timer
 sudo systemctl daemon-reload
-systemctl cat learnguard-ml-batch.service
+systemctl show --property=ExecStart learnguard-ml-batch.service
+systemctl list-timers --all learnguard-ml-batch.timer
 ```
 
-Expected: `ExecStart` starts with `/usr/bin/flock`.
+Verify that the effective command runs `run-ml.sh --mode detect-only --no-deps --wait-for-lock` and that the timer has a next activation. If a batch was already running before the update, check its journal because the new unit takes effect at the next activation.

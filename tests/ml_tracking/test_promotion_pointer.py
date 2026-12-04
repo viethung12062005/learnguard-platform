@@ -130,6 +130,11 @@ class PromotionPointerTest(unittest.TestCase):
                     self.assertEqual((code, report.outcome), (0, "ROLLBACK_ALREADY_APPLIED"))
                     self.assertEqual(report.active_release_id, "release-first")
                     self.assertEqual(pointer.read_bytes(), rolled_back)
+                    record = json.loads((artifacts / "pipeline-runs" / "last_run.json").read_text())
+                    self.assertEqual(record["run_id"], run_id)
+                    self.assertEqual(record["outcome"], "skipped")
+                    self.assertEqual(record["champion_release_id"], "release-first")
+                    self.assertEqual(record["rolled_back_from"], "release-second")
 
 
 if __name__ == "__main__":

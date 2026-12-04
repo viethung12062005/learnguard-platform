@@ -1,5 +1,7 @@
 # Runbook Triển khai Production trên DigitalOcean Droplet VM
 
+This runbook describes the legacy DigitalOcean timer. For the detection-only OCI production timer, see the [ML incident runbook](ml-incident.md#update-the-weekly-drift-timer-on-an-existing-oci-vm).
+
 > **Phiên bản:** 3.1 (Production Launch Hardened — 2026-11-23)
 > **Tham chiếu:** [ADR-0008](../docs/adr/0008-cloud-migration-digitalocean-vm.md), [ADR-0009](../docs/adr/0009-cicd-pipeline-digitalocean-ghcr.md), [Kiến trúc Đích DigitalOcean v3](../docs/architecture/digitalocean-target-architecture.md).
 

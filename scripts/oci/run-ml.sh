@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Run the ML pipeline (drift -> retrain -> score -> evaluate) ON the VM as lgops, invoked through OCI Run Command.
-#   run-ml.sh --mode auto|detect-only|force-retrain|rollback [--no-deps] [--target-release-id ID (rollback only)]
+#   run-ml.sh --mode auto|detect-only|force-retrain|rollback [--no-deps] [--wait-for-lock] [--target-release-id ID (rollback only)]
 #   --no-deps: never start or recreate services; fail unless postgres is already running and healthy.
+#   --wait-for-lock: wait up to one hour for the shared ML lock (default: fail immediately).
 # Everything verbose goes to /var/log/learnguard/ml-<mode>-<ts>.log; stdout stays SHORT (Run Command truncates
 # output at ~1 KB, keeping the head), so we print only a final one-line summary.
 set -euo pipefail
 
 MODE="auto"
 NO_DEPS=false
+LOCK_FLAGS=(-n)
 APPROVED=false
 LG_BASE="${LG_BASE:-/opt/learnguard}"
 COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
@@ -20,9 +22,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
     --no-deps) NO_DEPS=true; shift ;;
+    --wait-for-lock) LOCK_FLAGS=(-w 3600); shift ;;
     --approved) APPROVED=true; shift ;;
     --target-release-id) TARGET_RELEASE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -38,7 +41,7 @@ mkdir -p "${LOG_DIR}"
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
 LOG="${LOG_DIR}/ml-${MODE}-${TS}.log"
 exec 9>"${LG_BASE}/.ml.lock"
-flock -n 9 || { echo "[run-ml] another ML run is in progress"; exit 75; }
+flock "${LOCK_FLAGS[@]}" -E 75 9 || { echo "[run-ml] another ML run is in progress"; exit 75; }
 
 log() { printf '[run-ml] %s - %s\n' "$(date -u +%H:%M:%SZ)" "$*" | tee -a "${LOG}" >&2; }
 fail() { log "FAILED: $*"; echo "[run-ml] FAILED mode=${MODE}: $* (log: ${LOG})"; exit 1; }

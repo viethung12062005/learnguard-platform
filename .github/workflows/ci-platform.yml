@@ -166,6 +166,52 @@ jobs:
         run: |
           pytest -v tests/ --ignore=tests/airflow
 
+  test-frontend:
+    name: "Frontend pinned source tests and build"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout learnguard-platform
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Read frontend source pin
+        id: pins
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PYCODE' >> "$GITHUB_OUTPUT"
+          import re
+          from pathlib import Path
+          import yaml
+
+          fe = yaml.safe_load(Path("deploy/releases/sources.yaml").read_text(encoding="utf-8"))["components"]["fe"]
+          repo, ref = str(fe["repo"]), str(fe["ref"])
+          if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repo):
+              raise SystemExit("Invalid frontend repository")
+          if not re.fullmatch(r"[0-9a-f]{40}", ref):
+              raise SystemExit("Frontend ref must be a 40-hex commit SHA")
+          print(f"repo={repo}\nref={ref}")
+          PYCODE
+      - name: Checkout pinned frontend
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ steps.pins.outputs.repo }}
+          ref: ${{ steps.pins.outputs.ref }}
+          path: frontend
+          persist-credentials: false
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install, test and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build
+
   # Airflow DAG tests need apache-airflow, which must not share the environment above.
   test-airflow-dags:
     name: "L2 Gates: Airflow DAG tests"

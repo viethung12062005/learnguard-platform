@@ -64,7 +64,7 @@ docker compose -f docker-compose.prod.yml --profile batch run --rm ml-worker --m
 ```
 
 > [!NOTE]
-> Trong kiến trúc Docker Compose tách biệt container (`api` và `ml-worker` độc lập), endpoint `POST /evaluations/run` trên UI mặc định trả về `HTTP 503` có chủ đích vì `ML_REPO_DIR` không được mount vào container `api`. Việc chạy pipeline đánh giá và tái huấn luyện được thực thi an toàn qua `ml-worker` (systemd timer hàng tuần `learnguard-ml-batch.timer`, chạy thủ công qua Docker Compose hoặc workflow `mlops-drift-retrain.yml`), và xuất kết quả `eval-report.v1` vào shared volume để trang `/evaluations` đọc qua `GET /evaluations`.
+> In Docker Compose, the API container lacks the `ML_REPO_DIR` mount, so `POST /evaluations/run` returns `HTTP 503`. On OCI, the weekly `learnguard-ml-batch.timer` detects drift and publishes reports. Use the approved [ML incident workflow](ml-incident.md) for production incident retraining. The ML worker writes `eval-report.v1` reports to the shared volume, and the UI reads them through `GET /evaluations`.
 
 ### 4.2. Chạy Mô phỏng các Kịch bản Drift để Kiểm định Hệ thống (`data_simulator.py`)
 

@@ -346,7 +346,7 @@ open_log() { # name -> LOG
 }
 
 remediate() { # kind scope run_id [--approved]
-  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" before after prev_run run result=ok rc=0 state
+  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" before attempt_before after prev_run run result=ok rc=0 state tmp
   current_plan "${kind}" "${scope}" "${run_id}"
   if [[ "${approved}" != --approved ]] && needs_approval "${PLAN}" "${scope}"; then
     die "plan '${PLAN}' changes production and needs the approved job" 3
@@ -355,10 +355,20 @@ remediate() { # kind scope run_id [--approved]
   ensure_incident_dir
   open_log remediate
   state="$(state_file "${kind}" "${scope}" "${run_id}")"
-  before="$(champion "${scope}")"
+  attempt_before="$(champion "${scope}")"
   prev_run="$(jq -r '.run_id // ""' <<<"$(last_run "${scope}")")"
-  # Written first, so verify/rollback know the previous champion even if the command is killed.
-  jq -cn --arg action "${PLAN}" --arg before "${before}" '{action: $action, champion_before: $before}' > "${state}"
+  # The deployment lock serializes checkpoint creation and retries. Publish complete JSON
+  # before remediation starts so interruption cannot replace the original champion.
+  if [[ ! -e "${state}" ]]; then
+    tmp="$(mktemp "${state}.tmp.XXXXXX")"
+    if ! jq -cn --arg action "${PLAN}" --arg before "${attempt_before}" \
+      '{action: $action, champion_before: $before}' > "${tmp}" || ! mv -f "${tmp}" "${state}"; then
+      rm -f "${tmp}"
+      die "cannot write incident checkpoint" 1
+    fi
+  fi
+  before="$(jq -er 'select((.action | type) == "string" and (.champion_before | type) == "string") | .champion_before' "${state}")" ||
+    die "invalid incident checkpoint" 1
   case "${PLAN}" in
     retrain) bash "${LG_RUN_ML_SH}" --mode auto >>"${LOG}" 2>&1 || rc=$? ;;
     # Unattended on prod: --no-deps so diagnosis never starts or recreates a service.
@@ -373,7 +383,7 @@ remediate() { # kind scope run_id [--approved]
   if (( rc != 0 )); then
     result=failed
     # A rejected challenger exits 1 by design: a new run was recorded and the champion is untouched.
-    if [[ "${PLAN}" == retrain && "${before}" == "${after}" ]] &&
+    if [[ "${PLAN}" == retrain && "${attempt_before}" == "${after}" ]] &&
       jq -e --arg prev "${prev_run}" '.run_id != $prev and .outcome == "rejected"' >/dev/null <<<"${run}"; then
       result=rejected
     fi
