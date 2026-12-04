@@ -22,10 +22,52 @@ Usage: demo.sh <command> [args]
         (default: docker stop, needs 'recover'; --crash: kill the main process, the container restarts by itself)
   recover
   health
+  prepare       One button: init-db, up, doctor, journey-prep, all model cases, PASS/FAIL report
+  llm-window <1-10 minutes>   llm-fail on for a bounded window, then always off
+  api-outage --yes            guarded API outage with health before/during/after; always recovers
+  restore       llm-fail off, recover, health, doctor (safe; unlike 'reset' it deletes nothing)
+  summary <file>              (runner side) render a report of the four commands above as Markdown
 EOF
 }
 
 fail() { printf '[demo] %s\n' "$*" >&2; exit 1; }
+
+# Runner side: no VM files are needed to render a remote report.
+render_summary() { # remote-run transcript
+  local file="$1" base="" line kind a b path
+  base="$(sed -n 's/^B \(https\{0,1\}:\/\/[A-Za-z0-9.:-]*\)\/\{0,1\}$/\1/p' "$file" | head -n 1)"
+  if ! grep -qE '^[RVH] ' "$file"; then
+    printf 'No report came back from the VM. Check that the release with this action is deployed, then read the job log.\n'
+    return 0
+  fi
+  sed -n 's/^V \(.*\)$/**\1**/p' "$file" | tr -d '<>`'
+  if grep -q '^R ' "$file"; then
+    printf '\n| Step | Result |\n| --- | --- |\n'
+    sed -n 's/^R \([a-z-]*\) \(PASS\|FAIL\|SKIP\)$/| \1 | \2 |/p' "$file"
+  fi
+  if grep -q '^H ' "$file"; then
+    printf '\n| Phase | Health |\n| --- | --- |\n'
+    sed -n 's/^H \([a-z-]*\) \(.*\)$/| \1 | \2 |/p' "$file" | tr -d '<>`'
+  fi
+  if [[ -n "$base" ]]; then
+    printf '\n### Screens\n\n'
+    for path in / /overview /grafana/ /mlflow/ /airflow/ /kafka/; do printf -- '- %s%s\n' "$base" "$path"; done
+    while read -r kind a b; do
+      [[ "$kind" == S && "$a" =~ ^[a-z_]+$ && "$b" =~ ^/predictions/[A-Za-z0-9_/-]+$ ]] || continue
+      printf -- '- %s: %s%s\n' "$a" "$base" "$b"
+    done < "$file"
+  fi
+  if grep -q '^D ' "$file"; then
+    printf '\n### Details\n\n```\n'
+    sed -n 's/^D //p' "$file" | tr -d '`'
+    printf '```\n'
+  fi
+}
+if [[ "${1:-}" == summary ]]; then
+  [[ $# == 2 && -r "$2" ]] || fail "summary requires a readable file."
+  render_summary "$2"
+  exit 0
+fi
 
 action="${1:-}"
 scenario=""
@@ -37,10 +79,18 @@ fault_target=""
 fault_yes=false
 fault_crash=false
 demo_case=""
+window_minutes=""
 
 case "$action" in
   -h|--help) usage; exit 0 ;;
-  up|init-db|down|status|doctor|journey-prep|recover|health) [[ $# == 1 ]] || fail "$(usage)" ;;
+  up|init-db|down|status|doctor|journey-prep|recover|health|prepare|restore) [[ $# == 1 ]] || fail "$(usage)" ;;
+  llm-window)
+    window_minutes="${2:-}"
+    [[ $# == 2 && "$window_minutes" =~ ^([1-9]|10)$ ]] || fail "llm-window requires whole minutes from 1 to 10."
+    ;;
+  api-outage)
+    [[ $# == 2 && "$2" == --yes ]] || fail "REFUSED: api-outage stops the API container; run: api-outage --yes"
+    ;;
   reset)
     [[ $# -le 2 ]] || fail "$(usage)"
     run_id="${2-all}"
@@ -146,8 +196,28 @@ exec 3>&1
 exec >>"$log" 2>&1
 schedule_before=""
 stopped_container=""
+llm_window_open=false
+outage_open=false
+sleeper=""
 on_exit() {
   local rc=$?
+  # A second signal must not cut a revert short.
+  trap '' HUP INT TERM
+  [[ -z "$sleeper" ]] || kill "$sleeper" 2>/dev/null || true
+  if [[ "$llm_window_open" == true ]]; then
+    if child llm-fail off; then
+      printf 'V LLM fault reverted after an error or interruption\n' >&3
+    else
+      printf 'V LLM fault REVERT FAILED: run the reset action\n' >&3
+    fi
+  fi
+  if [[ "$outage_open" == true ]]; then
+    if child recover; then
+      printf 'V API recovered after an error or interruption\n' >&3
+    else
+      printf 'V API RECOVERY FAILED: run the reset action\n' >&3
+    fi
+  fi
   # Undo what an interrupted demo case changed.
   [[ -z "$stopped_container" ]] || docker start "$stopped_container" || true
   [[ -z "$schedule_before" ]] ||
@@ -160,8 +230,12 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if [[ "$action" != doctor ]]; then
+# Steps of a one-button command run under the lock their parent already holds.
+if [[ "$action" != doctor && "${LG_DEMO_LOCKED:-}" != 1 ]]; then
   exec 9>"$base/.demo.lock"
   if ! flock -n 9; then
     echo "[demo] Another demo command is in progress." >&3
@@ -541,7 +615,204 @@ wait_api() { # the proxy can lag the container healthcheck
   printf '%s' "$code"
 }
 
+# --- one-button commands -----------------------------------------------------
+# Run Command keeps about 1 KB of output, so these print only short tagged lines
+# (V verdict, B base URL, R result, S sample path, H health, D detail); see render_summary.
+self="${LG_DEMO_SELF:-${BASH_SOURCE[0]}}" # LG_DEMO_SELF: test hook
+child_out=""
+child() { # command args...: run it as its own process; output goes to the log and child_out
+  local rc=0 limit=()
+  [[ -z "${child_limit:-}" ]] || limit=(timeout -k 60 "$child_limit")
+  child_out="$(LG_DEMO_LOCKED=1 "${limit[@]}" bash "$self" "$@" 2>&1)" || rc=$?
+  printf '%s\n' "--- $* (rc=$rc)" "$child_out"
+  return "$rc"
+}
+
+nap() { # seconds; interruptible, so the revert in on_exit starts at once
+  sleep "$1" &
+  sleeper=$!
+  wait "$sleeper"
+  sleeper=""
+}
+
+results=()
+details=()
+samples=()
+failed_steps=0
+record() { # step PASS|FAIL|SKIP [detail]
+  results+=("R $1 $2")
+  [[ "$2" == PASS ]] || failed_steps=$((failed_steps + 1))
+  [[ -z "${3:-}" ]] || details+=("D $1: ${3:0:90}")
+}
+why_failed() { # the most telling line of the last step
+  local line
+  line="$(grep -E 'MISMATCH|\[FAIL\]|REFUSED|ERROR|Timed out' <<<"$child_out" | head -n 1 || true)"
+  [[ -n "$line" ]] || line="$(grep -v '^\[demo\] FAILED' <<<"$child_out" | tail -n 1 || true)"
+  tr -s ' ' <<<"$line"
+}
+
+# step <name> <command...>: bounded by what is left of the prepare budget; retries while busy (exit 75).
+step() {
+  local name="$1" rc left busy=0
+  shift
+  while true; do
+    left=$((prepare_deadline - SECONDS))
+    if (( left < 30 )); then record "$name" SKIP "time budget used up"; return 1; fi
+    rc=0
+    child_limit="$left" child "$@" || rc=$?
+    (( rc == 75 && ++busy <= 20 && prepare_deadline - SECONDS > 90 )) || break
+    nap "${LG_BUSY_WAIT:-30}"
+  done
+  if (( rc == 0 )); then record "$name" PASS; return 0; fi
+  record "$name" FAIL "rc=$rc $(why_failed)"
+  return 1
+}
+
+wait_ready() { # containers need a few minutes after 'up'
+  local until=$((SECONDS + ${LG_READY_TIMEOUT:-600})) left rc
+  while true; do
+    rc=0
+    child doctor || rc=$?
+    if (( rc == 0 )) && docker exec lg-stream-producer test -f /tmp/lg-stream-venv/ready; then
+      record doctor PASS
+      return 0
+    fi
+    left=$((until - SECONDS))
+    (( left > 0 && SECONDS < prepare_deadline )) || break
+    nap "${LG_READY_POLL:-20}"
+  done
+  record doctor FAIL "$(why_failed)"
+  return 1
+}
+
+run_prepare() {
+  local case_name ready=true line label=""
+  # Stays below the 7200 s Run Command timeout, so the report is always printed.
+  prepare_deadline=$((SECONDS + ${LG_PREPARE_BUDGET:-6600}))
+  resolve_urls
+  step init-db init-db || true
+  step up up || true
+  wait_ready || true
+  if step journey journey-prep; then
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^\ \ ([a-z_]+)\ .*\ \|\  ]]; then
+        label="${BASH_REMATCH[1]}"
+      elif [[ -n "$label" && "$line" =~ URL:\ .*(/predictions/[A-Za-z0-9_/-]+) ]]; then
+        samples+=("S $label ${BASH_REMATCH[1]}")
+        label=""
+      fi
+    done <<<"$child_out"
+  fi
+  # Keep scheduled runs out of the way between cases; on_exit restores the switch.
+  schedule_before="$(docker exec lg-airflow-scheduler airflow variables get demo_schedule_enabled 2>/dev/null | tr -d '[:space:]')" ||
+    schedule_before=""
+  [[ -z "$schedule_before" ]] ||
+    docker exec lg-airflow-scheduler airflow variables set demo_schedule_enabled false || ready=false
+  for case_name in baseline late-labels bad-feed gate-rejection rollback; do
+    if [[ "$ready" == true ]]; then
+      step "$case_name" run "$case_name" || true
+    else
+      record "$case_name" SKIP "scheduler unavailable"
+    fi
+  done
+  {
+    if (( failed_steps == 0 )); then echo "V PREPARE PASS"; else echo "V PREPARE FAIL ($failed_steps step(s))"; fi
+    echo "B $ui_base"
+    printf '%s\n' "${results[@]}" "${samples[@]}" "${details[@]}" | sed '/^$/d'
+  } | head -c 880 >&3 || true
+  (( failed_steps == 0 ))
+}
+
+health_line() { # phase -> H line; sets health_overall
+  local api
+  child health || true
+  health_overall="$(sed -n 's/^Overall: //p' <<<"$child_out")"
+  api="$(awk '$1 == "/api/health" {print $3; exit}' <<<"$child_out")"
+  printf 'H %s %s api=%s\n' "$1" "${health_overall:-UNKNOWN}" "${api:-?}" >&3
+}
+
+run_llm_window() {
+  resolve_urls
+  echo "B $ui_base" >&3
+  # Marked open before 'on': a half-applied fault is reverted too.
+  llm_window_open=true
+  if ! child llm-fail on; then
+    printf 'V LLM fault could not be enabled\nD %.200s\n' "$(why_failed)" >&3
+    return 1
+  fi
+  printf 'H fault-on %s for %s min\n' "$(date -u +%H:%M:%SZ)" "$window_minutes" >&3
+  nap $((window_minutes * ${LG_MINUTE_SECONDS:-60}))
+  llm_window_open=false
+  if ! child llm-fail off; then
+    printf 'V LLM fault REVERT FAILED: run the reset action\nD %.200s\n' "$(why_failed)" >&3
+    return 1
+  fi
+  printf 'H fault-off %s\n' "$(date -u +%H:%M:%SZ)" >&3
+  health_line after
+  if [[ "$health_overall" != HEALTHY ]]; then
+    echo "V LLM fault reverted, but health is not HEALTHY" >&3
+    return 1
+  fi
+  echo "V LLM FAULT WINDOW PASS (reverted)" >&3
+}
+
+run_api_outage() {
+  local rc=0 code
+  resolve_urls
+  echo "B $ui_base" >&3
+  health_line before
+  if [[ "$health_overall" != HEALTHY ]]; then
+    echo "V REFUSED: not healthy before the drill; nothing was stopped" >&3
+    return 1
+  fi
+  outage_open=true
+  if child fault api --yes; then
+    health_line during
+    if [[ "$health_overall" != DEGRADED ]]; then rc=1; fi
+    nap "${LG_OUTAGE_HOLD:-90}"
+  else
+    rc=1
+  fi
+  if child recover || child recover; then
+    outage_open=false
+    code="$(wait_api)"
+    [[ "$code" == 200 ]] || rc=1
+  else
+    rc=1
+  fi
+  health_line after
+  [[ "$health_overall" == HEALTHY ]] || rc=1
+  if (( rc == 0 )); then echo "V API OUTAGE DRILL PASS (recovered)" >&3
+  else echo "V API OUTAGE DRILL FAIL: check the table, then run the reset action" >&3; fi
+  return "$rc"
+}
+
+run_restore() {
+  local name
+  resolve_urls
+  for name in llm-fail-off recover health doctor; do
+    case "$name" in
+      llm-fail-off) if child llm-fail off; then record "$name" PASS; else record "$name" FAIL "$(why_failed)"; fi ;;
+      recover) if child recover; then record "$name" PASS; wait_api >/dev/null; else record "$name" FAIL "$(why_failed)"; fi ;;
+      health)
+        if child health && grep -q '^Overall: HEALTHY' <<<"$child_out"; then record "$name" PASS
+        else record "$name" FAIL "$(grep -E 'HTTP|exited|missing' <<<"$child_out" | grep -v 'HTTP 200' | head -n 1 || true)"; fi ;;
+      doctor) if child doctor; then record "$name" PASS; else record "$name" FAIL "$(why_failed)"; fi ;;
+    esac
+  done
+  {
+    if (( failed_steps == 0 )); then echo "V RESET PASS"; else echo "V RESET FAIL ($failed_steps step(s))"; fi
+    echo "B $ui_base"
+    printf '%s\n' "${results[@]}" "${details[@]}" | sed '/^$/d'
+  } | head -c 880 >&3 || true
+  (( failed_steps == 0 ))
+}
+
 case "$action" in
+  prepare) run_prepare || exit 1 ;;
+  llm-window) run_llm_window || exit 1 ;;
+  api-outage) run_api_outage || exit 1 ;;
+  restore) run_restore || exit 1 ;;
   init-db)
     LG_DEMO_ML_WRITER_PASSWORD="$(get_env LG_DEMO_ML_WRITER_PASSWORD)"
     [[ -n "$LG_DEMO_ML_WRITER_PASSWORD" ]] || fail "Demo writer password is missing."
