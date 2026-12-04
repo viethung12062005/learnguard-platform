@@ -4,8 +4,8 @@ Dành cho người dẫn video. Thời gian dưới đây là phân bổ cảnh,
 
 ## Chuẩn bị trước khi quay
 
-- Đăng nhập sẵn `/airflow/`, `/mlflow/`, `/kafka/`, `/grafana/` và ứng dụng qua hostname HTTPS; không đưa thông tin đăng nhập lên hình. Chạy `scripts/oci/demo.sh status` và `scripts/oci/demo.sh health` trên VM, kiểm tra sức khỏe và ghi số `total` của `/api/predictions`. Ghi lại định danh active release production từ nguồn đã được vận hành xác nhận; `demo.sh` không có lệnh đọc riêng con trỏ production.
-- Trên Airflow: **DAGs → learnguard_drift_retrain → Runs**, chọn lần hoàn tất mới nhất của từng `gradual_covariate_drift`, `corrupted_feed_quarantine`, `rejected_challenger_guard`; kiểm tra cấu hình `scenario` và ghi DAG run ID, thời gian, kết quả và champion trước/sau. Chuẩn bị sẵn tab Graph, log và scorecard. `status` chỉ báo lần demo ML cuối, không tìm được lần cuối theo từng scenario; không có lệnh đó trong `demo.sh`.
+- Đăng nhập sẵn `/airflow/`, `/mlflow/`, `/kafka/`, `/grafana/` và ứng dụng qua hostname HTTPS; không đưa thông tin đăng nhập lên hình. Chạy `scripts/oci/demo.sh status` và `scripts/oci/demo.sh health` trên VM, kiểm tra sức khỏe và ghi số `total` của `/api/predictions`. Chạy `scripts/oci/demo-evidence.sh prod-release` để ghi release production, `total` và thời điểm trước khi quay.
+- Chạy `scripts/oci/demo-evidence.sh last-runs` (hoặc `last-runs --json`) để tìm lần hoàn tất mới nhất của từng `gradual_covariate_drift`, `corrupted_feed_quarantine`, `rejected_challenger_guard`; kiểm tra cấu hình `scenario` và ghi DAG run ID, thời gian, kết quả và champion trước/sau. Chuẩn bị sẵn tab Graph, log và scorecard. Đối chiếu với Airflow và scorecard; trường `not found` chưa được xác minh.
 - Chuẩn bị ảnh hoặc tab đã kiểm chứng cho `LGDriftHigh`, bản ghi DLQ, ba scorecard, alias và production trước/sau. Xác nhận gate thực sự thất bại ở lần rejected; không đoán tên gate. Xác nhận số production không đổi trong khoảng quay; hệ thống production có thể tự thay đổi bởi hoạt động khác.
 - Năm tên hợp lệ: `baseline_no_drift`, `gradual_covariate_drift`, `new_semester_cohort`, `corrupted_feed_quarantine`, `rejected_challenger_guard`. Mặc định phát lại 4 tuần, `--week 3`, `--magnitude 1.0`; tuần 1–4, magnitude > 0 và ≤ 10. Scenario rejected tự đặt `force_retrain`.
 
@@ -13,7 +13,7 @@ Dành cho người dẫn video. Thời gian dưới đây là phân bổ cảnh,
 
 | Thời gian | Màn hình | Thao tác | Lời thoại | Bằng chứng chỉ vào | Dự phòng |
 | --- | --- | --- | --- | --- | --- |
-| 0:00–0:20 | Production và sơ đồ cách ly | Mở ứng dụng, xem số dự đoán; đối chiếu active release đã ghi. | “Ta phát lại OULAD có chèn drift trên bản demo riêng; production vẫn phục vụ bình thường.” | `total`, active release production trước quay; `artifacts-demo`, `learnguard_demo`, `learnguard-demo` | Dùng ảnh trước quay có giờ; nếu thiếu một giá trị, nói chưa xác minh. |
+| 0:00–0:20 | Production và sơ đồ cách ly | Chạy `scripts/oci/demo-evidence.sh prod-release` và mở ứng dụng; ghi kết quả có thời điểm. | “Ta phát lại OULAD có chèn drift trên bản demo riêng; production vẫn phục vụ bình thường.” | `total`, active release production trước quay; `artifacts-demo`, `learnguard_demo`, `learnguard-demo` | Dùng ảnh trước quay có giờ; nếu thiếu một giá trị, nói chưa xác minh. |
 | 0:20–0:30 | Terminal | Chạy `scripts/oci/demo.sh scenario gradual_covariate_drift`; lưu ID dòng `Scheduled`. | “Tôi khởi chạy một lần gradual mới; việc phát lại là mô phỏng.” | `Scheduled gradual_covariate_drift id=...` | Nếu không nhận ID, chuyển sang run hoàn tất đã chuẩn bị. |
 | 0:30–0:45 | Airflow | Mở Graph của run mới; nếu đang chạy, chuyển tab run gradual đã hoàn tất. | “Sensor đợi dữ liệu, contract kiểm tra chất lượng trước khi đo drift.” | `stream_ingest_sensor`, `data_contract_gate`, `drift_check` | Giải thích theo Graph lần hoàn tất. |
 | 0:45–1:05 | Airflow và scorecard | Mở log/XCom `drift_check`, sau đó `retrain` và artifacts của run hoàn tất. | “Drift đủ mạnh cho phép huấn luyện lại; ba cổng vẫn phải đánh giá challenger.” | `DRIFT_RETRAIN_RECOMMENDED`, `max_psi`, `eval_data.json`, `eval_ml.json`, `eval_behavioral.json` | Dùng scorecard đã lưu; nếu PSI không vượt 0.20, không khẳng định vượt ngưỡng. |
@@ -22,7 +22,7 @@ Dành cho người dẫn video. Thời gian dưới đây là phân bổ cảnh,
 | 1:35–1:55 | Kafka và Airflow | Kafka → topic `lg.vle.events.dlq`, tìm ID run corrupted; Airflow mở Graph run tương ứng. | “Feed lỗi đi vào DLQ; cổng chất lượng cách ly dữ liệu.” | `lg.vle.events.dlq`, `data_contract_gate`, `quarantine` | Mở báo cáo chất lượng đã lưu; không nói có DLQ nếu không thấy. |
 | 1:55–2:10 | Airflow | Mở kết quả `quarantine` và so sánh champion demo trước/sau run corrupted. | “Dữ liệu bị cách ly nên không đưa challenger lên phục vụ.” | `quarantined`, champion trước/sau | Dùng bằng chứng đã ghi; thiếu thì nói chưa xác minh. |
 | 2:10–2:35 | Airflow và MLflow | Mở run rejected, log `retrain` và ba scorecard; chỉ gate có `fail`. | “Challenger bị từ chối tại gate được đánh dấu; champion được giữ lại.” | `REJECT_CHALLENGER_KEEP_CHAMPION`, `rejected`, gate `fail`, champion trước/sau | Nếu không thấy gate, nói chưa xác định gate và không nêu tên. |
-| 2:35–2:50 | Production | Quay lại cùng màn hình và cùng nguồn active release như đầu cảnh. | “Đối chiếu trước và sau: release và số dự đoán production như đã ghi.” | active release và `total` sau quay | Nếu khác hoặc thiếu, đọc đúng số quan sát, không kết luận không đổi. |
+| 2:35–2:50 | Production | Chạy lại `scripts/oci/demo-evidence.sh prod-release` và đối chiếu kết quả đầu cảnh. | “Đối chiếu trước và sau: release và số dự đoán production như đã ghi.” | active release và `total` sau quay | Nếu khác hoặc thiếu, đọc đúng số quan sát, không kết luận không đổi. |
 | 2:50–3:00 | Màn hình kết quả | Giữ kết quả hoặc dùng thời gian đệm chuyển tab. | “Cơ chế quyết định thật được trình diễn trên dữ liệu phát lại có kiểm soát.” | ID run và kết quả đã xác nhận | Dùng thời gian đệm này khi chuyển màn hình chậm. |
 
 ## Theo dõi run và đọc màn hình
@@ -61,20 +61,20 @@ Lấy DAG run ID từ dòng `Scheduled ... id=...`; trong Airflow chọn DAG và
 
 ## Cần bổ sung / đo khi tập dượt
 
-1. Lệnh trong `demo.sh` tìm lần hoàn tất mới nhất theo từng scenario chưa tồn tại; hiện phải chọn bằng Airflow UI. Xác minh lịch xoay năm scenario và URL chi tiết run trên VM.
-2. Cách đọc active release production và registry alias demo qua giao diện được phép; xác nhận Grafana/exporter đang trỏ nguồn nào. Đo thời lượng thực tế và chuẩn bị bằng chứng alert, gate lỗi, DLQ và trước/sau production.
+1. Xác minh lịch xoay năm scenario và URL chi tiết run trên VM.
+2. Cách đọc registry alias demo qua giao diện được phép; xác nhận Grafana/exporter đang trỏ nguồn nào. Đo thời lượng thực tế và chuẩn bị bằng chứng alert, gate lỗi, DLQ và trước/sau production.
 3. Có **8 nhóm khẳng định cần kiểm chứng trên VM**: lịch xoay vòng; run hoàn tất theo ba scenario; kết quả live; DLQ; gate thất bại; alias demo; nguồn Grafana/alert; active release và số prediction production trước/sau. Không xem các kỳ vọng này là kết quả đã quan sát.
 
 ## Kiểm tra tài liệu
 
-Đã kiểm tra 16 liên kết tương đối tồn tại và đối chiếu 51 tên trọng yếu (task, scenario, topic, quyết định, artifact, alias, alert và panel) bằng so khớp chuỗi với các tệp trong bảng nguồn. Đây là kiểm tra tĩnh, không chứng minh kết quả trên VM.
+Kiểm tra liên kết tương đối và đối chiếu nguồn trong bảng dưới bằng kiểm tra tĩnh. Đây là kiểm tra tĩnh, không chứng minh kết quả trên VM.
 
 ## Nguồn
 
 | Nội dung | Mã nguồn |
 | --- | --- |
 | DAG, nhánh, thời gian, DB và experiment | [DAG demo](../../airflow/dags/learnguard_drift_retrain.py), [định nghĩa DAG](../../airflow/dags/lg_dag.py), [hàm nhánh](../../airflow/dags/lg_common.py) |
-| Lệnh, tên scenario và mặc định | [demo.sh](../../scripts/oci/demo.sh), [stream contract](../../deploy/streaming/contract.py) |
+| Lệnh, tên scenario và mặc định | [demo.sh](../../scripts/oci/demo.sh), [demo-evidence.sh](../../scripts/oci/demo-evidence.sh), [stream contract](../../deploy/streaming/contract.py) |
 | Topics và DLQ | [topics.sh](../../deploy/streaming/topics.sh), [consumer](../../deploy/streaming/consumer.py) |
 | Quyết định, ngưỡng, gate và release | [drift monitor](../../deploy/ml/drift_monitor.py), [retrain pipeline](../../deploy/ml/retrain_pipeline.py) |
 | MLflow, aliases, lịch sử | [tracking](../../deploy/ml/mlflow_tracking.py), [retrain pipeline](../../deploy/ml/retrain_pipeline.py), [cấu hình registry demo](../../deploy/digitalocean/docker-compose.demo-airflow.yml) |
