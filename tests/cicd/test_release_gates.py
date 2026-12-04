@@ -196,6 +196,16 @@ RUN_DEPLOY = (
     'check_https() { return "${STUB_HTTPS_RC:-0}"; }; main "$@"'
 )
 PLACEHOLDER = "ghcr.io/o/x@sha256:" + "1" * 64
+ML_UNIT = "learnguard-ml-batch.service"
+OLD_UNIT = "[Service]\nExecStart=/opt/learnguard/scripts/oci/run-ml.sh --mode auto\n"
+# `show` reports the installed file like systemd does, unless STUB_EXEC simulates an override.
+SYSTEMCTL_STUB = """#!/usr/bin/env bash
+printf 'systemctl %s\\n' "$*" >> "$STUB_LOG"
+if [[ "$1" == show ]]; then
+  cmd="${STUB_EXEC:-$(sed -n 's/^ExecStart=//p' "$LG_SYSTEMD_DIR/learnguard-ml-batch.service")}"
+  printf '{ path=%s ; argv[]=%s ; ignore_errors=no ; }\\n' "${cmd%% *}" "$cmd"
+fi
+"""
 
 
 class RunDeployRestoreTest(unittest.TestCase):
@@ -219,6 +229,10 @@ class RunDeployRestoreTest(unittest.TestCase):
         executable(scripts / "cd" / "smoke-test.sh", "#!/usr/bin/env bash\nexit 0\n")
         executable(scripts / "oci" / "bootstrap-app.sh", BOOTSTRAP_STUB)
         executable(self.tmp / "bin" / "docker", DOCKER_STUB)
+        executable(self.tmp / "bin" / "sudo", '#!/usr/bin/env bash\nexec "$@"\n')
+        executable(self.tmp / "bin" / "systemctl", SYSTEMCTL_STUB)
+        self.units = self.tmp / "units"
+        self.units.mkdir()
         (self.compose / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
         self.env_file = self.compose / ".env"
         self.last_good = self.compose / "last_good_release.env"
@@ -235,7 +249,8 @@ class RunDeployRestoreTest(unittest.TestCase):
              "--sha", "c" * 40, "--api-image", NEW, "--fe-image", NEW, "--ml-image", NEW],
             env={"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "LG_BASE": str(self.base),
                  "LG_LOG_DIR": str(self.tmp / "log"), "LG_STATE_DIR": str(self.tmp / "state"),
-                 "STUB_LOG": str(self.tmp / "calls.log"), "LG_POLL_SECONDS": "0", **env},
+                 "STUB_LOG": str(self.tmp / "calls.log"), "LG_POLL_SECONDS": "0",
+                 "LG_SYSTEMD_DIR": str(self.units), **env},
             capture_output=True, text=True, timeout=90, check=False,
         )
 
@@ -293,6 +308,42 @@ class RunDeployRestoreTest(unittest.TestCase):
         self.assertEqual(self.status(), "success")
 
 
+    def test_deploy_installs_detect_only_ml_unit_or_restores_it_and_fails(self) -> None:
+        unit = self.units / ML_UNIT
+        cloud = yaml.safe_load((ROOT / "infra/oci/cloud-init.yaml").read_text(encoding="utf-8"))
+        expected = next(e["content"] for e in cloud["write_files"] if e["path"].endswith(ML_UNIT))
+        for name, env, ok in (("upgrade", {}, True), ("repeat", {}, True),
+                              ("override", {"STUB_EXEC": "/x/run-ml.sh --mode auto"}, False)):
+            with self.subTest(name):
+                self.write_env(OLD, "false")
+                if name != "repeat":
+                    unit.write_text(OLD_UNIT, encoding="utf-8")
+                (self.tmp / "calls.log").unlink(missing_ok=True)
+                result = self.run_deploy(**env)
+                calls = (self.tmp / "calls.log").read_text(encoding="utf-8")
+                self.assertEqual(result.returncode == 0, ok, result.stdout + self.log())
+                self.assertEqual(unit.read_text(encoding="utf-8"), expected if ok else OLD_UNIT)
+                self.assertIn("systemctl daemon-reload", calls)
+                if not ok:
+                    self.assertIn("Could not install the detect-only", self.log())
+                    self.assertNotIn("docker", calls)
+                    self.assertIn(OLD, self.env_file.read_text(encoding="utf-8"))
+
+
+REPO = "o/platform"
+GH_STUB = """#!/usr/bin/env bash
+case "$2" in
+  */jobs*) cat "$STUB_DIR/jobs.json" ;;
+  repos/o/platform/actions/runs/42) cat "$STUB_DIR/run.json" ;;
+  *) exit 1 ;;
+esac
+"""
+# `docker buildx imagetools inspect ghcr.io/o/<name>:<sha> ...` -> digest recorded for that tag.
+REGISTRY_STUB = """#!/usr/bin/env bash
+cat "$STUB_DIR/$(basename "$4")"
+"""
+
+
 class ManualDeployGateTest(unittest.TestCase):
     """cd-oci-prod.yml: manual runs are tested and limited to releases recorded on main."""
 
@@ -303,6 +354,11 @@ class ManualDeployGateTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name)
+        self.stubs = self.repo / ".stubs"
+        self.stubs.mkdir()
+        executable(self.stubs / "gh", GH_STUB)
+        executable(self.stubs / "docker", REGISTRY_STUB)
+        self.builds: dict[str, str] = {}
         self.git("init", "-q", "-b", "main")
         self.old = self.release("a")
         self.new = self.release("b")
@@ -311,26 +367,56 @@ class ManualDeployGateTest(unittest.TestCase):
         self.git("checkout", "-q", "main")
 
     def git(self, *args: str) -> str:
-        return subprocess.run(
+        result = subprocess.run(
             ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
-             *args],
-            cwd=self.repo, capture_output=True, text=True, timeout=30, check=True,
-        ).stdout.strip()
+             "-c", "gc.auto=0", "-c", "maintenance.auto=false", *args],
+            cwd=self.repo, capture_output=True, text=True, timeout=30, check=False,
+            env={**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"},
+        )
+        self.assertEqual(result.returncode, 0, f"git {args}: {result.stdout}{result.stderr}")
+        return result.stdout.strip()
 
-    def release(self, digit: str) -> str:
-        image = {"image": f"ghcr.io/o/x@sha256:{digit * 64}",
-                 "source_repo": "org/repo", "source_commit": "c" * 40}
-        path = self.repo / "deploy" / "releases" / "prod.yaml"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.safe_dump({
-            "schema": "release-manifest.v2",
-            "components": {"api": image, "frontend": image, "ml_batch": image}}), encoding="utf-8")
-        (path.parent / "sources.yaml").write_text(yaml.safe_dump({"components": {
-            name: {"repo": "org/repo", "ref": "c" * 40} for name in ("api", "ml", "fe")
-        }}), encoding="utf-8")
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", f"release {digit}")
+    def commit(self, message: str) -> str:
+        # Releases rewrite files with same-sized content; drop the index entries so git re-reads
+        # them instead of trusting cached file timestamps.
+        self.git("rm", "-r", "-q", "--cached", "--ignore-unmatch", "--", ".github", "deploy")
+        self.git("add", "-A", "--", ".github", "deploy")
+        self.git("commit", "-q", "-m", message)
         return self.git("rev-parse", "HEAD")
+
+    def release(self, digit: str, label: str = "", recorder: str = "(?m)") -> str:
+        """Build commit plus the manifest commit its release run records; returns the latter."""
+        releases = self.repo / "deploy" / "releases"
+        releases.mkdir(parents=True, exist_ok=True)
+        workflow = self.repo / ".github" / "workflows" / "release-oci.yml"
+        workflow.parent.mkdir(parents=True, exist_ok=True)
+        workflow.write_text(f'# {digit}\npattern = r"{recorder}(^  "\n', encoding="utf-8")
+        ref = digit * 40
+        (releases / "sources.yaml").write_text(yaml.safe_dump({"components": {
+            name: {"image_name": name, "repo": "org/repo", "ref": ref} for name in ("api", "ml", "fe")
+        }}), encoding="utf-8")
+        built = self.commit(f"build {digit}")
+        components = {}
+        for component, name in (("api", "api"), ("frontend", "fe"), ("ml_batch", "ml")):
+            (self.stubs / f"{name}:{built}").write_text(f"sha256:{digit * 64}\n", encoding="utf-8")
+            components[component] = {"image": f"ghcr.io/o/{name}@sha256:{digit * 64}",
+                                     "source_repo": "org/repo",
+                                     "source_commit": label if label and component == "api" else ref}
+        (releases / "prod.yaml").write_text(yaml.safe_dump(
+            {"schema": "release-manifest.v2", "components": components}), encoding="utf-8")
+        recorded = self.commit(f"record {digit}\n\nDeployed to OCI by workflow run 42; pinned.")
+        self.builds[recorded] = built
+        self.evidence(built)
+        return recorded
+
+    def evidence(self, built: str, conclusion: str = "success", deploy: str = "success") -> None:
+        (self.stubs / "run.json").write_text(json.dumps({
+            "path": ".github/workflows/release-oci.yml", "conclusion": conclusion, "head_branch": "main",
+            "event": "push", "head_sha": built, "head_repository": {"full_name": REPO}}), encoding="utf-8")
+        jobs = {f"Build & scan ({c}, arm64)": "success" for c in ("api", "ml", "fe")}
+        jobs["Deploy to OCI (production) / deploy"] = deploy
+        (self.stubs / "jobs.json").write_text(json.dumps(
+            {"jobs": [{"name": k, "conclusion": v} for k, v in jobs.items()]}), encoding="utf-8")
 
     def resolve(self, **env: str) -> tuple[int, str]:
         output = self.repo / "output"
@@ -338,7 +424,8 @@ class ManualDeployGateTest(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, "-c", self.resolver], cwd=self.repo, capture_output=True, text=True,
             timeout=30, check=False,
-            env={"PATH": os.environ["PATH"], "API_IMAGE": "", "FE_IMAGE": "", "ML_IMAGE": "", "SHA": "",
+            env={"PATH": f"{self.stubs}:{os.environ['PATH']}", "STUB_DIR": str(self.stubs),
+                 "GITHUB_REPOSITORY": REPO, "API_IMAGE": "", "FE_IMAGE": "", "ML_IMAGE": "", "SHA": "",
                  "MANIFEST_COMMIT": "", "HOST_IP": "192.0.2.1", "GITHUB_SHA": self.new,
                  "GITHUB_REF": "refs/heads/main", "GITHUB_OUTPUT": str(output), **env},
         )
@@ -359,9 +446,10 @@ class ManualDeployGateTest(unittest.TestCase):
     def test_manual_dispatch_redeploys_only_releases_recorded_on_main(self) -> None:
         for commit, digit in (("", "b"), (self.old, "a")):
             with self.subTest(commit=commit):
+                self.evidence(self.builds[commit or self.new])
                 rc, output = self.resolve(MANIFEST_COMMIT=commit)
                 self.assertEqual(rc, 0)
-                self.assertIn(f"api_image=ghcr.io/o/x@sha256:{digit * 64}", output)
+                self.assertIn(f"api_image=ghcr.io/o/api@sha256:{digit * 64}", output)
                 self.assertIn(f"sha={self.new}", output)
         arbitrary = f"ghcr.io/o/x@sha256:{'e' * 64}"
         for name, env in (
@@ -375,16 +463,41 @@ class ManualDeployGateTest(unittest.TestCase):
                 self.assertNotEqual(rc, 0)
                 self.assertNotIn("api_image", output)
 
-    def test_manual_deploy_rejects_untested_source(self) -> None:
-        pins_path = self.repo / "deploy/releases/sources.yaml"
-        pins = yaml.safe_load(pins_path.read_text(encoding="utf-8"))
-        pins["components"]["api"]["ref"] = "d" * 40
-        pins_path.write_text(yaml.safe_dump(pins), encoding="utf-8")
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", "change tested pin")
-        rc, output = self.resolve(GITHUB_SHA=self.git("rev-parse", "HEAD"))
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(output, "")
+    def test_manual_rollback_is_verified_against_the_selected_release_evidence(self) -> None:
+        # self.old was built from pins that main has since replaced.
+        built = self.builds[self.old]
+        for name, broken in (
+            ("recorded", lambda: None),
+            ("failed run", lambda: self.evidence(built, conclusion="failure")),
+            ("never deployed", lambda: self.evidence(built, deploy="skipped")),
+            ("other digest", lambda: (self.stubs / f"api:{built}").write_text("sha256:" + "f" * 64)),
+        ):
+            with self.subTest(name):
+                self.evidence(built)
+                broken()
+                rc, output = self.resolve(MANIFEST_COMMIT=self.old)
+                self.assertEqual(rc == 0, name == "recorded")
+                self.assertEqual(bool(output), name == "recorded")
+        # An untested source label is refused, except for releases made by the defective recorder.
+        for recorder, digit, accepted in (("(?m)", "e", False), ("(?ms)", "f", True)):
+            with self.subTest(recorder=recorder):
+                commit = self.release(digit, label="9" * 40, recorder=recorder)
+                self.assertEqual(self.resolve(GITHUB_SHA=commit)[0] == 0, accepted)
+
+    def test_release_recorder_updates_each_component_block(self) -> None:
+        jobs = yaml.safe_load((WORKFLOWS / "release-oci.yml").read_text(encoding="utf-8"))["jobs"]
+        run = next(s["run"] for s in jobs["record"]["steps"] if "prod.yaml" in s.get("name", ""))
+        script = run.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        releases = self.repo / "deploy" / "releases"
+        for name in ("prod.yaml", "sources.yaml"):
+            shutil.copy(ROOT / "deploy" / "releases" / name, releases / name)
+        image = "ghcr.io/o/x@sha256:" + "7" * 64
+        subprocess.run([sys.executable, "-c", script], cwd=self.repo, check=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "API_IMAGE": image, "ML_IMAGE": image, "FE_IMAGE": image})
+        manifest = yaml.safe_load((releases / "prod.yaml").read_text(encoding="utf-8"))["components"]
+        pins = yaml.safe_load((releases / "sources.yaml").read_text(encoding="utf-8"))["components"]
+        for component, key in (("api", "api"), ("ml_batch", "ml"), ("frontend", "fe")):
+            self.assertEqual(manifest[component]["source_commit"], pins[key]["ref"], component)
 
     def test_gated_release_call_passes_its_digests(self) -> None:
         image = f"ghcr.io/o/x@sha256:{'e' * 64}"

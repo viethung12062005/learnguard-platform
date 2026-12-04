@@ -10,7 +10,8 @@
 #   --host defaults to 161-118-219-146.sslip.io
 #
 # Steps: flock -> clone/fetch/checkout <sha> in $LG_BASE/repo -> rsync deploy/ + scripts/
-#        into $LG_BASE (never .env, last_good_release.env, data/) -> bootstrap-app.sh --phase env
+#        into $LG_BASE (never .env, last_good_release.env, data/) -> install + verify the
+#        detect-only ML timer service (previous unit restored if that fails) -> bootstrap-app.sh --phase env
 #        -> deploy-do.sh (guard, backup, migrate, rolling update, smoke, auto-rollback)
 #        -> bootstrap-app.sh --phase tls -> HTTPS check on https://<host>/healthz
 #        -> only then promote last_good_release.env.pending to last_good_release.env.
@@ -23,7 +24,7 @@
 # once TLS is on, so ENABLE_TLS is switched to false for the deploy step and the tls phase
 # turns it back on (about 10 s of HTTPS interruption per release). A trap restores it on failure.
 #
-# Environment (tests): LG_BASE, LG_LOG_DIR, LG_STATE_DIR, LG_REPO_URL
+# Environment (tests): LG_BASE, LG_LOG_DIR, LG_STATE_DIR, LG_REPO_URL, LG_SYSTEMD_DIR
 # =============================================================================
 # SC2031: on_exit sources bootstrap-app.sh in a subshell only to borrow compose_tls (it keeps the
 # MLOps overlay); the variables are intentionally not shared back.
@@ -34,6 +35,9 @@ LG_BASE="${LG_BASE:-/opt/learnguard}"
 LG_LOG_DIR="${LG_LOG_DIR:-/var/log/learnguard}"
 LG_STATE_DIR="${LG_STATE_DIR:-/var/lib/learnguard}"
 LG_REPO_URL="${LG_REPO_URL:-https://github.com/viethung12062005/learnguard-platform.git}"
+LG_SYSTEMD_DIR="${LG_SYSTEMD_DIR:-/etc/systemd/system}"
+ML_UNIT="learnguard-ml-batch.service"
+ML_EXEC="/opt/learnguard/scripts/oci/run-ml.sh --mode detect-only --no-deps --wait-for-lock"
 DEFAULT_HOST="161-118-219-146.sslip.io"
 COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
 ENV_FILE="${COMPOSE_DIR}/.env"
@@ -44,7 +48,7 @@ UNVERIFIED=false; PREV_IMAGES=(); CERT_BACKUP=""
 
 log() { printf '[run-deploy] %s - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # --- pure helpers (unit-tested) ----------------------------------------------
 valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
@@ -192,6 +196,57 @@ sync_repo() {
   find "${LG_BASE}/scripts" -type f -name '*.sh' -exec chmod 0755 {} +
 }
 
+# Terraform ignores cloud-init changes on an existing VM, so the deploy owns the weekly ML service.
+# Keep this text equal to the unit in infra/oci/cloud-init.yaml.
+ml_unit() {
+  cat <<EOF
+[Unit]
+Description=LearnGuard Weekly Drift Detection
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=lgops
+WorkingDirectory=/opt/learnguard/deploy/digitalocean
+# run-ml.sh waits up to one hour for the shared /opt/learnguard/.ml.lock.
+ExecStart=${ML_EXEC}
+StandardOutput=journal
+StandardError=journal
+EOF
+}
+
+apply_ml_unit() { # $1 = new unit file
+  local effective
+  "${SUDO[@]}" install -m 0644 "$1" "${LG_SYSTEMD_DIR}/${ML_UNIT}" || return 1
+  "${SUDO[@]}" systemctl daemon-reload || return 1
+  effective="$(systemctl show --property=ExecStart --value "${ML_UNIT}")" || return 1
+  # Exactly one command, and it is ours: a drop-in override must not slip through.
+  [[ "${effective}" != *$'\n'* && "${effective}" == *"argv[]=${ML_EXEC} ;"* ]] && return 0
+  log "ERROR: effective ExecStart of ${ML_UNIT}: ${effective:-<empty>}"
+  return 1
+}
+
+# Idempotent. A later deploy failure keeps the detect-only unit: the old one could retrain unapproved.
+install_ml_unit() {
+  local dest="${LG_SYSTEMD_DIR}/${ML_UNIT}" new old had=false ok=true
+  new="$(mktemp)"; old="$(mktemp)"
+  ml_unit > "${new}"
+  if [[ -e "${dest}" ]]; then cp "${dest}" "${old}"; had=true; fi
+  apply_ml_unit "${new}" || ok=false
+  if [[ "${ok}" == "false" ]]; then
+    if [[ "${had}" == "true" ]]; then
+      "${SUDO[@]}" install -m 0644 "${old}" "${dest}" || log "CRITICAL: could not restore ${ML_UNIT}"
+    else
+      "${SUDO[@]}" rm -f "${dest}" || log "CRITICAL: could not remove ${ML_UNIT}"
+    fi
+    "${SUDO[@]}" systemctl daemon-reload || log "CRITICAL: daemon-reload failed after restoring ${ML_UNIT}"
+  fi
+  rm -f "${new}" "${old}"
+  [[ "${ok}" == "true" ]] || die "Could not install the detect-only ${ML_UNIT}; no containers were changed"
+  log "Verified ${ML_UNIT}: ExecStart=${ML_EXEC}"
+}
+
 check_https() {
   local curl_args=(-fsS --max-time 10)
   [[ "${STAGING}" == "true" ]] && curl_args+=(-k)
@@ -243,7 +298,7 @@ main() {
   if [[ "${DRY_RUN}" == "true" ]]; then
     log "[DRY-RUN] sha=${SHA} host=${HOST} staging=${STAGING}"
     log "[DRY-RUN] api=${API_IMAGE}"; log "[DRY-RUN] fe=${FE_IMAGE}"; log "[DRY-RUN] ml=${ML_IMAGE}"
-    log "[DRY-RUN] steps: flock, git checkout, rsync, bootstrap env, deploy-do.sh, bootstrap tls, https check"
+    log "[DRY-RUN] steps: flock, git checkout, rsync, ml timer unit, bootstrap env, deploy-do.sh, bootstrap tls, https check"
     exit 0
   fi
 
@@ -262,6 +317,7 @@ main() {
   printf '[run-deploy] deploying %.12s\n' "${SHA}" >&3
 
   sync_repo
+  install_ml_unit
   local bootstrap="${LG_BASE}/scripts/oci/bootstrap-app.sh"
   local bs_args=(--host "${HOST}"); [[ "${STAGING}" == "true" ]] && bs_args+=(--staging)
 

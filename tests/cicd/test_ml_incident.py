@@ -37,10 +37,18 @@ printf 'docker %s\\n' "$*" >> "$STUB_LOG"
 RUN_ML_STUB = """#!/usr/bin/env bash
 printf 'run-ml %s\\n' "$*" >> "$STUB_LOG"
 if [[ "$*" == *"--mode rollback"* ]]; then
-  printf '{"current_release":{"release_id":"%s"}}' "${@: -1}" > "$STUB_POINTER"
+  while [[ $# -gt 0 ]]; do [[ "$1" != --target-release-id ]] || target="$2"; shift; done
+  printf '{"current_release":{"release_id":"%s"}}' "$target" > "$STUB_POINTER"
+  exit 0
 fi
+champion() { sed 's/.*"release_id": *"\\([^"]*\\)".*/\\1/' "$STUB_POINTER"; }
+before="$(champion)"
 [[ -z "${STUB_NEW_CHAMPION:-}" ]] ||
   printf '{"current_release":{"release_id":"%s"}}' "$STUB_NEW_CHAMPION" > "$STUB_POINTER"
+report=""
+while [[ $# -gt 0 ]]; do [[ "$1" != --champion-report ]] || report="$2"; shift; done
+[[ -z "$report" || -n "${STUB_NO_REPORT:-}" ]] ||
+  printf '{"before":"%s","after":"%s"}' "$before" "$(champion)" > "$report"
 printf '{"run_id":"new-run","outcome":"%s"}' "${STUB_OUTCOME:-retrained}" > "$STUB_LAST_RUN"
 exit "${STUB_ML_RC:-0}"
 """
@@ -365,11 +373,71 @@ class VmActionTest(Base):
         self.ok_json("remediate", "data_drift", "prod", "r1", STUB_OUTCOME="detect_only")
         state = self.data / "incidents" / "state" / "data_drift-prod-r1.json"
         self.assertEqual(json.loads(state.read_text()),
-                         {"action": "monitor", "champion_before": "release-old", "retrained": True})
+                         {"action": "monitor", "champion_before": "release-old", "champion_produced": "release-new",
+                          "retrained": True, "unattributed": False})
         result = self.run_script("verify", "data_drift", "prod", "r1", STUB_HEALTH="DEGRADED")
         self.assertTrue(json.loads(result.stdout)["rollback_needed"], result.stdout)
         rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
         self.assertEqual((rolled["result"], rolled["champion"]), ("rolled_back", "release-old"))
+
+    def test_old_incident_rollback_keeps_a_newer_champion(self) -> None:
+        self.drift(True)
+        self.ok_json("remediate", "data_drift", "prod", "r1", "--approved", STUB_NEW_CHAMPION="release-b")
+        self.write(self.pointer, {"current_release": {"release_id": "release-c"}})
+        verified = self.run_script("verify", "data_drift", "prod", "r1", STUB_HEALTH="DEGRADED")
+        self.assertFalse(json.loads(verified.stdout)["rollback_needed"], verified.stdout)
+        result = self.run_script("rollback", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["result"], "superseded")
+        self.assertEqual(json.loads(self.pointer.read_text())["current_release"]["release_id"], "release-c")
+        self.assertNotIn("--mode rollback", self.calls())
+
+    def test_retry_promotion_over_a_newer_champion_restores_that_champion(self) -> None:
+        self.drift(True)
+        self.ok_json("remediate", "data_drift", "prod", "r1", "--approved", STUB_NEW_CHAMPION="release-b")
+        self.write(self.pointer, {"current_release": {"release_id": "release-c"}})
+        self.ok_json("remediate", "data_drift", "prod", "r1", "--approved", STUB_NEW_CHAMPION="release-d")
+        rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual((rolled["result"], rolled["champion"]), ("rolled_back", "release-c"))
+        self.assertIn("--target-release-id release-c --expected-champion release-d", self.calls())
+
+    def test_unattributed_champion_change_is_not_rolled_back(self) -> None:
+        self.drift(True)
+        self.ok_json("remediate", "data_drift", "prod", "r1", "--approved",
+                     STUB_NEW_CHAMPION="release-new", STUB_NO_REPORT="1")
+        result = self.run_script("rollback", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["result"], "unattributed")
+        self.assertNotIn("--mode rollback", self.calls())
+
+    def test_run_ml_checks_the_expected_champion_and_reports_promotions(self) -> None:
+        run_ml = SCRIPT.parent / "run-ml.sh"
+        executable(self.tmp / "bin" / "docker", """#!/usr/bin/env bash
+printf 'docker %s\\n' "$*" >> "$STUB_LOG"
+[[ "$1" != inspect ]] || echo running/healthy
+[[ "$*" != *"--mode force-retrain"* ]] || printf '{"current_release":{"release_id":"release-new"}}' > "$STUB_POINTER"
+""")
+        oulad = self.data / "oulad"
+        oulad.mkdir(parents=True)
+        for name in ("assessments", "courses", "studentAssessment", "studentInfo", "studentRegistration",
+                     "studentVle", "vle"):
+            (oulad / f"{name}.csv").write_text("x\n", encoding="utf-8")
+
+        def run(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["bash", str(run_ml), "--no-deps", *args], env=self.env,
+                                  capture_output=True, text=True, timeout=30, check=False)
+
+        refused = run("--mode", "rollback", "--approved", "--target-release-id", "release-a",
+                      "--expected-champion", "release-b")
+        self.assertEqual(refused.returncode, 1, refused.stderr)
+        self.assertIn("expected release-b", refused.stdout)
+        self.assertNotIn("ml-worker", self.calls())
+        accepted = run("--mode", "rollback", "--approved", "--target-release-id", "release-a",
+                       "--expected-champion", "release-old")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        report = self.tmp / "report.json"
+        run("--mode", "force-retrain", "--champion-report", str(report))
+        self.assertEqual(json.loads(report.read_text()), {"before": "release-old", "after": "release-new"})
 
     def test_invalid_checkpoint_fails_closed(self) -> None:
         self.drift(True)

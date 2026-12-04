@@ -247,6 +247,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read   # cd-oci-prod.yml requests it for manual-rollback verification
     uses: ./.github/workflows/cd-oci-prod.yml
     with:
       api_image: ${{ needs.resolve.outputs.api_image }}
@@ -306,7 +307,7 @@ jobs:
           def set_in_block(src, block, key, value):
               # Replace `key:` inside the 2-space-indented `block:` under `components:`.
               pattern = re.compile(
-                  r"(?ms)(^  " + re.escape(block) + r":\n(?:    .*\n)*?    " + re.escape(key) + r': )"[^"\n]*"'
+                  r"(?m)(^  " + re.escape(block) + r":\n(?:    .*\n)*?    " + re.escape(key) + r': )"[^"\n]*"'
               )
               new, n = pattern.subn(lambda m: m.group(1) + '"' + value + '"', src, count=1)
               if n != 1:

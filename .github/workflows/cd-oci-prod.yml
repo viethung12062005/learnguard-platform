@@ -2,7 +2,8 @@ name: Deploy production to OCI
 # Production images only come from a gated release:
 #   workflow_call      release-oci.yml passes freshly built digests after its platform tests.
 #   workflow_dispatch  redeploys digests recorded in deploy/releases/prod.yaml on main (now or at an
-#                      earlier main commit), after the platform tests run here.
+#                      earlier main commit), after the platform tests run here. Each digest and source
+#                      is checked against the release run that recorded it, not against current pins.
 on:
   workflow_call:
     inputs:
@@ -34,11 +35,20 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
+    permissions:
+      contents: read
+      actions: read   # manual dispatch reads the recorded release run
+      packages: read  # manual dispatch resolves the release's image tags
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Log in to GHCR (manual dispatch reads release image tags)
+        if: inputs.api_image == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Resolve and validate inputs
         id: inputs
         env:
@@ -48,12 +58,61 @@ jobs:
           SHA: ${{ inputs.sha }}
           MANIFEST_COMMIT: ${{ inputs.manifest_commit }}
           HOST_IP: ${{ vars.OCI_HOST }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 -m pip install --quiet pyyaml
           python3 - <<'PY'
-          import ipaddress, os, re, subprocess
+          import ipaddress, json, os, re, subprocess
           import yaml
+
+          def read(*command):
+              return subprocess.check_output(command, text=True)
+
+          def load(commit, path):
+              return yaml.safe_load(read('git', 'show', f'{commit}:{path}'))
+
+          def verify_release(commit, sha, components):
+              # The evidence is the release run that recorded this manifest, never the current pins.
+              repo = os.environ['GITHUB_REPOSITORY']
+              history = read('git', 'log', '--format=%B', commit, '--', 'deploy/releases/prod.yaml')
+              recorded = re.search(r'(?:workflow run |/actions/runs/)(\d+)', history)
+              if not recorded:
+                  raise SystemExit('Manifest was not recorded by a release run')
+              url = f'repos/{repo}/actions/runs/{recorded[1]}'
+              run = json.loads(read('gh', 'api', url))
+              if (run['path'].split('@')[0] != '.github/workflows/release-oci.yml'
+                      or run['conclusion'] != 'success' or run['head_branch'] != 'main'
+                      or run['event'] not in ('push', 'workflow_dispatch')
+                      or run['head_repository']['full_name'] != repo):
+                  raise SystemExit(f'Run {recorded[1]} is not a successful main release run')
+              release = run['head_sha']
+              if subprocess.run(['git', 'merge-base', '--is-ancestor', release, sha]).returncode:
+                  raise SystemExit('Release commit is not on main')
+              jobs = {job['name']: job['conclusion']
+                      for job in json.loads(read('gh', 'api', f'{url}/jobs?per_page=100'))['jobs']}
+              for job in (*(f'Build & scan ({c}, arm64)' for c in ('api', 'ml', 'fe')),
+                          'Deploy to OCI (production) / deploy'):
+                  if jobs.get(job) != 'success':
+                      raise SystemExit(f'Release run lacks a successful job: {job}')
+              built = load(release, 'deploy/releases/sources.yaml')['components']
+              # Releases whose own recorder matched across lines never updated api/ml source labels;
+              # for those two the release's sources.yaml (the build input) is authoritative.
+              stale_labels = '(?ms)(^  ' in read('git', 'show', f'{release}:.github/workflows/release-oci.yml')
+              owner = repo.split('/')[0].lower()
+              for component, key in (('api', 'api'), ('frontend', 'fe'), ('ml_batch', 'ml')):
+                  entry, source = components[component], built[key]
+                  tag = f"ghcr.io/{owner}/{source['image_name']}"
+                  digest = read('docker', 'buildx', 'imagetools', 'inspect', f'{tag}:{release}',
+                                '--format', '{{.Manifest.Digest}}').strip()
+                  if entry['image'] != f'{tag}@{digest}':
+                      raise SystemExit(f'Manifest {component} digest was not produced by release {release}')
+                  if (entry.get('source_repo'), entry.get('source_commit')) != (source['repo'], source['ref']):
+                      if not (stale_labels and component != 'frontend'):
+                          raise SystemExit(f'Manifest {component} source differs from what release {release} built')
+                      print(f"::warning::{component}: stale manifest label; release built {source['repo']}@{source['ref']}")
+              print(f'Verified against release run {recorded[1]} of {release}')
+
           names = {'API_IMAGE': 'api', 'FE_IMAGE': 'frontend', 'ML_IMAGE': 'ml_batch'}
           given = [os.environ[key] for key in (*names, 'SHA')]
           if all(given):  # called by release-oci.yml with the release it just built and tested
@@ -68,17 +127,10 @@ jobs:
                   raise SystemExit('manifest_commit must be a 40-hex commit')
               if subprocess.run(['git', 'merge-base', '--is-ancestor', commit, sha]).returncode:
                   raise SystemExit('manifest_commit is not on main')
-              manifest = yaml.safe_load(subprocess.check_output(
-                  ['git', 'show', f'{commit}:deploy/releases/prod.yaml'], text=True))
+              manifest = load(commit, 'deploy/releases/prod.yaml')
               if manifest['schema'] != 'release-manifest.v2':
                   raise SystemExit('Unsupported release manifest')
-              pins = yaml.safe_load(subprocess.check_output(
-                  ['git', 'show', f'{sha}:deploy/releases/sources.yaml'], text=True))['components']
-              for component, pin in (('api', 'api'), ('frontend', 'fe'), ('ml_batch', 'ml')):
-                  source = manifest['components'][component]
-                  tested = pins[pin]
-                  if source.get('source_repo') != tested['repo'] or source.get('source_commit') != tested['ref']:
-                      raise SystemExit(f'Manifest {component} source differs from tested source pin')
+              verify_release(commit, sha, manifest['components'])
               values = {key: manifest['components'][name]['image'] for key, name in names.items()}
           else:
               raise SystemExit('Images and sha must all come from the calling release')

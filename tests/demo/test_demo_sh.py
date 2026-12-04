@@ -58,6 +58,9 @@ case "$cmd" in
     running="$(<"$state_dir/${container}.running")"
     health="$(<"$state_dir/${container}.health")"
     case "$fmt" in
+      *Config.Env*)
+        printf '%s\n' "${STUB_API_FAULT_ENV:-}"
+        ;;
       *State.Pid*)
         printf '%s\n' "${STUB_PID:-12345}"
         ;;
@@ -113,7 +116,7 @@ case "$cmd" in
     esac
     ;;
   compose)
-    exit 0
+    exit "${STUB_COMPOSE_RC:-0}"
     ;;
   *)
     exit 0
@@ -414,6 +417,24 @@ class DemoShStubTests(unittest.TestCase):
         self.assertEqual(
             start_lines, ["docker start lg-postgres", "docker start lg-api"]
         )
+
+    def test_llm_fail_off_keeps_override_until_api_is_healthy(self) -> None:
+        override = self.live_dir / "docker-compose.demo-llm-fail.yml"
+        self.assertEqual(self._run_demo("llm-fail", "on").returncode, 0)
+        self._set_container("lg-api", status="running", running="true", health="unhealthy")
+        for _ in range(2):  # a retry must not report the fault as already off
+            res = self._run_demo("llm-fail", "off")
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertNotIn("already off", res.stdout)
+            self.assertTrue(override.exists())
+        self._set_container("lg-api", status="running", running="true", health="healthy")
+        for env in ({"STUB_COMPOSE_RC": "1"}, {"STUB_API_FAULT_ENV": "present"}):
+            res = self._run_demo("llm-fail", "off", extra_env=env)
+            self.assertNotEqual(res.returncode, 0, res.stdout)
+            self.assertTrue(override.exists())
+        res = self._run_demo("llm-fail", "off")
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertFalse(override.exists())
 
     def test_llm_fail_on_off_and_idempotency(self) -> None:
         override = self.live_dir / "docker-compose.demo-llm-fail.yml"

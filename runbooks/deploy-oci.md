@@ -1,6 +1,6 @@
 # OCI production deployment and recovery
 
-Owner: LearnGuard platform team. Last reviewed: 2026-11-29. Review every 90 days.
+Owner: LearnGuard platform team. Last reviewed: 2026-12-04. Review every 90 days.
 
 Use this runbook to set up and operate the OCI production deployment. A failed deployment can interrupt the service; inspect the release and backup before recovery. Do not use this procedure to recreate infrastructure or rotate database credentials.
 
@@ -66,6 +66,19 @@ Expected: `ok`, HTTP 200, with a trusted certificate. First issuance briefly sto
 ## Rollback and pause
 
 `deploy-do.sh` invokes rollback for its guarded migration, health and smoke failures. Check its log and previous image digests before invoking `scripts/cd/rollback-do.sh --compose-dir /opt/learnguard/deploy/digitalocean` as `lgops` through a secret-free Run Command. Expected: rollback exits zero and HTTPS health returns 200. Database migrations may require a separate restore; do not assume image rollback reverses schema changes. Escalate failed recovery to the platform owner and OCI support.
+
+### Redeploy a recorded release
+
+```bash
+git log --format='%H %ad %s' --date=short origin/main -- deploy/releases/prod.yaml
+gh workflow run cd-oci-prod.yml --ref main -f manifest_commit=<40-hex commit> -f dry_run=true --repo "$GH_REPO"
+```
+
+Expected: the log says `Verified against release run <id>`. The check requires that run to be a successful `release-oci.yml` run on main with successful build/scan and production deploy jobs, and every manifest digest to equal the image tagged with that run's commit and built from its `sources.yaml`. A hand-written manifest, or a deleted or overwritten tag, is refused; if GitHub no longer has the run record, that release cannot be redeployed this way. A `stale manifest label` warning marks a release recorded before the recorder fix: its `api`/`ml_batch` source labels may be wrong and the warning shows what was built. Releases made before the release workflow ran platform tests have only build, scan and deploy smoke evidence. Rerun without `dry_run` and approve the `production` environment to deploy.
+
+### Weekly ML timer service
+
+Every deploy writes `learnguard-ml-batch.service` as detect-only and verifies the effective `ExecStart` before changing containers. On `Could not install the detect-only learnguard-ml-batch.service` the previous unit is restored and the deploy fails: inspect `systemctl cat learnguard-ml-batch.service` on the VM, remove any drop-in override, and rerun. A later deploy or rollback failure keeps the detect-only unit. Expected on the VM: `systemctl show --property=ExecStart learnguard-ml-batch.service` shows `--mode detect-only --no-deps --wait-for-lock`.
 
 Pause or resume the VM only via a reviewed Terraform plan changing `infra/oci` variable `vm_enabled`; the operator applies through the infrastructure workflow. Check whether the implementation stops or destroys the instance before approving any plan, and confirm reserved IP and data volume retention. Recheck HTTPS after resume.
 

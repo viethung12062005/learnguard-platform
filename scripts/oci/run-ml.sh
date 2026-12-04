@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Run the ML pipeline (drift -> retrain -> score -> evaluate) ON the VM as lgops, invoked through OCI Run Command.
-#   run-ml.sh --mode auto|detect-only|force-retrain|rollback [--no-deps] [--wait-for-lock] [--target-release-id ID (rollback only)]
+#   run-ml.sh --mode auto|detect-only|force-retrain|rollback [--no-deps] [--wait-for-lock] [--champion-report FILE]
+#     [--target-release-id ID] [--expected-champion ID]   (both rollback only)
+#   --expected-champion: refuse the rollback unless ID is still the champion, checked under the ML lock.
+#   --champion-report: write the champion before and after the pipeline run, both read under the ML lock.
 #   --no-deps: never start or recreate services; fail unless postgres is already running and healthy.
 #   --wait-for-lock: wait up to one hour for the shared ML lock (default: fail immediately).
 # Everything verbose goes to /var/log/learnguard/ml-<mode>-<ts>.log; stdout stays SHORT (Run Command truncates
@@ -15,6 +18,8 @@ LG_BASE="${LG_BASE:-/opt/learnguard}"
 COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
 LOG_DIR="${LG_LOG_DIR:-/var/log/learnguard}"
 TARGET_RELEASE=""
+EXPECTED_CHAMPION=""
+CHAMPION_REPORT=""
 DATA_DIR="${LG_BASE}/data"
 OULAD_FILES=(assessments.csv courses.csv studentAssessment.csv studentInfo.csv studentRegistration.csv studentVle.csv vle.csv)
 
@@ -25,7 +30,9 @@ while [[ $# -gt 0 ]]; do
     --wait-for-lock) LOCK_FLAGS=(-w 3600); shift ;;
     --approved) APPROVED=true; shift ;;
     --target-release-id) TARGET_RELEASE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,7p' "$0"; exit 0 ;;
+    --expected-champion) EXPECTED_CHAMPION="$2"; shift 2 ;;
+    --champion-report) CHAMPION_REPORT="$2"; shift 2 ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -35,6 +42,9 @@ if [[ "${MODE}" == rollback && "${APPROVED}" != true ]]; then
 fi
 if [[ -n "${TARGET_RELEASE}" ]] && ! [[ "${MODE}" == rollback && "${TARGET_RELEASE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
   echo "invalid --target-release-id (rollback mode only)" >&2; exit 2
+fi
+if [[ -n "${EXPECTED_CHAMPION}" ]] && ! [[ "${MODE}" == rollback && "${EXPECTED_CHAMPION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+  echo "invalid --expected-champion (rollback mode only)" >&2; exit 2
 fi
 
 mkdir -p "${LOG_DIR}"
@@ -77,13 +87,17 @@ else
   "${COMPOSE[@]}" up -d postgres >>"${LOG}" 2>&1
 fi
 
+champion() {
+  local root="${LG_DATA_ROOT:-$(awk 'index($0, "LG_DATA_ROOT=") == 1 { print substr($0, 14); exit }' .env)}"
+  python3 -c 'import sys,json;print((json.load(sys.stdin).get("current_release") or {}).get("release_id") or "?")' \
+    < "${root:-${DATA_DIR}}/artifacts/model-releases/active_release.json" 2>/dev/null || echo "n/a"
+}
+
 # --- rollback: previous (or named) champion; lineage in pipeline-runs; safe to repeat ---
 if [[ "${MODE}" == rollback ]]; then
-  champion() {
-    python3 -c 'import sys,json;print((json.load(sys.stdin).get("current_release") or {}).get("release_id") or "?")' \
-      < "${DATA_DIR}/artifacts/model-releases/active_release.json" 2>/dev/null || echo "n/a"
-  }
   BEFORE="$(champion)"
+  [[ -z "${EXPECTED_CHAMPION}" || "${BEFORE}" == "${EXPECTED_CHAMPION}" ]] ||
+    fail "champion is ${BEFORE}, expected ${EXPECTED_CHAMPION}; nothing was rolled back"
   ROLLBACK=(--mode rollback)
   [[ -z "${TARGET_RELEASE}" ]] || ROLLBACK+=(--target-release-id "${TARGET_RELEASE}")
   log "rolling back from champion=${BEFORE} target=${TARGET_RELEASE:-previous} (log: ${LOG})"
@@ -94,11 +108,14 @@ if [[ "${MODE}" == rollback ]]; then
   exit 0
 fi
 START="$(date +%s)"
+BEFORE="$(champion)"
 set +e
 "${COMPOSE[@]}" --profile batch run "${RUN_FLAGS[@]}" ml-worker --mode "${MODE}" >>"${LOG}" 2>&1
 RC=$?
 set -e
 ELAPSED=$(( $(date +%s) - START ))
+[[ -z "${CHAMPION_REPORT}" ]] ||
+  printf '{"before":"%s","after":"%s"}\n' "${BEFORE}" "$(champion)" > "${CHAMPION_REPORT}"
 [[ "${RC}" -eq 0 ]] || { tail -n 15 "${LOG}" >&2; fail "ml-worker exit code ${RC} after ${ELAPSED}s"; }
 
 PRED="$(docker exec lg-postgres sh -c 'psql -U "${POSTGRES_USER:-lgadmin}" -d "${POSTGRES_DB:-learnguard}" -tAc "select count(*) from ml_predictions"' 2>/dev/null | tr -d '[:space:]' || true)"

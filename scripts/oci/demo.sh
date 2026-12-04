@@ -875,8 +875,17 @@ YAML
         echo "[demo] llm-fail is already off; no changes." >&3
         exit 0
       fi
-      rm -f -- "$llm_fail_override"
+      # The override is the recovery state: remove it only once the API runs healthy without the fault.
       "${base_compose[@]}" up -d --no-deps --force-recreate --wait api
+      api_state="$(docker inspect --format '{{.State.Status}}{{if .State.Health}}/{{.State.Health.Status}}{{end}}' lg-api)" ||
+        fail "Cannot inspect lg-api; the llm-fail override is kept. Re-run: demo.sh llm-fail off"
+      [[ "$api_state" == running/healthy ]] ||
+        fail "lg-api is $api_state; the llm-fail override is kept. Re-run: demo.sh llm-fail off"
+      fault_env="$(docker inspect --format '{{range .Config.Env}}{{if eq . "LLM_API_KEY=demo-llm-fail-unreachable"}}present{{end}}{{end}}' lg-api)" ||
+        fail "Cannot inspect lg-api; the llm-fail override is kept. Re-run: demo.sh llm-fail off"
+      [[ -z "$fault_env" ]] ||
+        fail "lg-api still has the fault settings; the llm-fail override is kept. Re-run: demo.sh llm-fail off"
+      rm -f -- "$llm_fail_override"
       printf '[demo] llm-fail DISABLED: removed %s and recreated api with original .env settings.\n' "$llm_fail_override" >&3
     fi
     ;;
