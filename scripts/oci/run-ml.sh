@@ -4,6 +4,8 @@
 #     [--run-id ID]   (not rollback)   [--target-release-id ID] [--expected-champion ID]   (both rollback only)
 #   --expected-champion: refuse the rollback unless ID is still the champion, checked under the ML lock.
 #   --run-id: pipeline run ID for the ml-worker; a promoted release is named release-<ID>.
+#   --model-type logistic|xgboost: model new challengers are trained with. Default: LG_MODEL_TYPE in .env, else xgboost.
+#   --approved-by WHO --approval-id ID: production approval, needed to promote XGBoost (not rollback; both or none).
 #   --champion-report: write the champion before the pipeline run starts, then before and after it, both read under
 #     the ML lock. No file means the worker was never started.
 #   --no-deps: never start or recreate services; fail unless postgres is already running and healthy.
@@ -23,6 +25,9 @@ TARGET_RELEASE=""
 EXPECTED_CHAMPION=""
 CHAMPION_REPORT=""
 RUN_ID=""
+MODEL_TYPE=""
+APPROVED_BY=""
+APPROVAL_ID=""
 DATA_DIR="${LG_BASE}/data"
 OULAD_FILES=(assessments.csv courses.csv studentAssessment.csv studentInfo.csv studentRegistration.csv studentVle.csv vle.csv)
 
@@ -36,7 +41,10 @@ while [[ $# -gt 0 ]]; do
     --expected-champion) EXPECTED_CHAMPION="$2"; shift 2 ;;
     --champion-report) CHAMPION_REPORT="$2"; shift 2 ;;
     --run-id) RUN_ID="$2"; shift 2 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    --model-type) MODEL_TYPE="$2"; shift 2 ;;
+    --approved-by) APPROVED_BY="$2"; shift 2 ;;
+    --approval-id) APPROVAL_ID="$2"; shift 2 ;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -52,6 +60,13 @@ if [[ -n "${EXPECTED_CHAMPION}" ]] && ! [[ "${MODE}" == rollback && "${EXPECTED_
 fi
 if [[ -n "${RUN_ID}" ]] && ! [[ "${MODE}" != rollback && "${RUN_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
   echo "invalid --run-id (not for rollback mode)" >&2; exit 2
+fi
+if [[ -n "${MODEL_TYPE}" ]] && ! [[ "${MODEL_TYPE}" =~ ^(logistic|xgboost)$ ]]; then
+  echo "invalid --model-type" >&2; exit 2
+fi
+if [[ -n "${APPROVED_BY}${APPROVAL_ID}" ]] && ! [[ "${MODE}" != rollback &&
+  "${APPROVED_BY}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}$ && "${APPROVAL_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$ ]]; then
+  echo "invalid --approved-by/--approval-id (both or none, not for rollback mode)" >&2; exit 2
 fi
 
 mkdir -p "${LOG_DIR}"
@@ -125,6 +140,15 @@ champion_report() { # [champion_after]; atomic, so a reader never sees half a re
 }
 WORKER=(--mode "${MODE}")
 [[ -z "${RUN_ID}" ]] || WORKER+=(--run-id "${RUN_ID}")
+if [[ "${MODE}" == detect-only ]]; then
+  MODEL_TYPE="" # nothing is trained
+elif [[ -z "${MODEL_TYPE}" ]]; then
+  MODEL_TYPE="$(awk 'index($0, "LG_MODEL_TYPE=") == 1 { value = substr($0, 15); gsub(/[[:space:]"\047]/, "", value); print value; exit }' .env)"
+  MODEL_TYPE="${MODEL_TYPE:-xgboost}"
+fi
+[[ "${MODE}" == detect-only || "${MODEL_TYPE}" =~ ^(logistic|xgboost)$ ]] || fail "invalid LG_MODEL_TYPE in .env"
+[[ -z "${MODEL_TYPE}" ]] || RUN_FLAGS+=(-e "LG_MODEL_TYPE=${MODEL_TYPE}")
+[[ -z "${APPROVED_BY}" ]] || RUN_FLAGS+=(-e "LG_PROMOTION_APPROVED_BY=${APPROVED_BY}" -e "LG_PROMOTION_APPROVAL_ID=${APPROVAL_ID}")
 START="$(date +%s)"
 BEFORE="$(champion)"
 champion_report

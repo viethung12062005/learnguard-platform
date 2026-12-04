@@ -10,6 +10,15 @@ on:
         type: choice
         options: [detect-only, auto, force-retrain]
         default: detect-only
+      model_type:
+        description: "Challenger model; default = LG_MODEL_TYPE on the VM (xgboost when unset)"
+        type: choice
+        options: [default, xgboost, logistic]
+        default: default
+      approve_xgboost_promotion:
+        description: "Approve promoting an XGBoost challenger that passes all gates (validation-only evidence; holdout 2014J was already consumed)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -43,14 +52,25 @@ jobs:
           OCI_CLI_REGION: ${{ vars.OCI_REGION }}
           INSTANCE_ID: auto
           MODE: ${{ inputs.mode }}
+          MODEL_TYPE: ${{ inputs.model_type }}
+          APPROVE_XGBOOST: ${{ inputs.approve_xgboost_promotion }}
+          APPROVER: github-production:${{ github.actor }}
+          APPROVAL_ID: github-run:${{ github.run_id }}/${{ github.run_attempt }}
         run: |
           set -euo pipefail
           case "$MODE" in force-retrain|auto|detect-only) ;; *) echo "invalid mode"; exit 1 ;; esac
+          extra=""
+          case "$MODEL_TYPE" in default) ;; xgboost|logistic) extra+=" --model-type $MODEL_TYPE" ;; *) echo "invalid model type"; exit 1 ;; esac
+          if [[ "$APPROVE_XGBOOST" == true ]]; then
+            # A bot actor such as name[bot] is not a person who can approve.
+            [[ "$APPROVER" =~ ^github-production:[A-Za-z0-9-]+$ ]] || { echo "invalid approver"; exit 1; }
+            extra+=" --approved-by $APPROVER --approval-id $APPROVAL_ID"
+          fi
           command_file="$(mktemp)"
           trap 'rm -f "$command_file"' EXIT
           cat > "$command_file" <<EOF_COMMAND
           set -euo pipefail
-          sudo -n -u lgops -H bash -c 'exec bash /opt/learnguard/scripts/oci/run-ml.sh --mode $MODE'
+          sudo -n -u lgops -H bash -c 'exec bash /opt/learnguard/scripts/oci/run-ml.sh --mode $MODE$extra'
           EOF_COMMAND
           {
             echo "### ML ${MODE} on the OCI VM"

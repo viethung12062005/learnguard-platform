@@ -31,10 +31,17 @@ publish() { # source target
 run_ml() {
   local image="$1" repo="$2" script="$3"
   shift 3
+  # Demo only: the model type, and a demo approver an operator named explicitly.
+  local model=(-e "LG_MODEL_TYPE=${LG_MODEL_TYPE:-logistic}")
+  if [[ -n "${LG_DEMO_PROMOTION_APPROVED_BY:-}" && -n "${LG_DEMO_PROMOTION_APPROVAL_ID:-}" ]]; then
+    model+=(-e "LG_PROMOTION_APPROVED_BY=${LG_DEMO_PROMOTION_APPROVED_BY}"
+      -e "LG_PROMOTION_APPROVAL_ID=${LG_DEMO_PROMOTION_APPROVAL_ID}")
+  fi
   docker run --rm --name "lg-demo-ml-$$" --user 10001:10001 --network lg_backend_net \
     --memory 8g --cpus 2 --security-opt no-new-privileges:true \
     -v "$demo_dir:/mnt/data/artifacts" \
     -v "$repo/deploy/ml:/opt/learnguard/deploy/ml:ro" \
+    "${model[@]}" \
     -e MPLCONFIGDIR=/tmp/learnguard-matplotlib \
     -e "LEARNGUARD_CUTOFF_DAY=${LEARNGUARD_CUTOFF_DAY:-27}" \
     -e MLFLOW_TRACKING_URI=http://mlflow:5000 \
@@ -75,10 +82,12 @@ case "$action" in
     # interrupted seed): it cannot score simulator replays, so bootstrap again.
     rm -f -- "$pointer"
     run_id="demo-seed-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    run_ml "$image" "$repo" seed_demo_champion.py --run-id "$run_id"
+    seed_rc=0
+    run_ml "$image" "$repo" seed_demo_champion.py --run-id "$run_id" || seed_rc=$?
     has_champion "$pointer" || { echo "The demo seed run did not publish a champion." >&2; exit 1; }
     publish "$pointer" "$seed_pointer"
     echo "[seed-demo] seeded $(jq -r '.current_release.release_id' "$pointer")"
+    [[ "$seed_rc" == 0 ]] || { echo "[seed-demo] the XGBoost challenger was not promoted; the demo champion is Logistic" >&2; exit "$seed_rc"; }
     ;;
   rollback)
     [[ $# == 4 ]] || usage

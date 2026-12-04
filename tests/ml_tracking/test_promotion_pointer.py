@@ -95,7 +95,7 @@ class PromotionPointerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             model_dir = Path(temporary)
             (model_dir / "model.manifest.json").write_text(
-                json.dumps({"model_type": "xgboost.sklearn.XGBClassifier"}), encoding="utf-8",
+                json.dumps({"model_type": "sklearn.ensemble.RandomForestClassifier"}), encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "champion_model_type_unsupported"):
                 self.pipeline._score_snapshot_with_champion_release(

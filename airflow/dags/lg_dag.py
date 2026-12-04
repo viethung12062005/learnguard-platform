@@ -152,8 +152,14 @@ def ml_task(task_id, *, demo, mode):
     private_environment = {
         "LEARNGUARD_PG_DSN": f"postgresql://{role}:{quote(password, safe='')}@postgres:5432/{quote(db, safe='')}",
     }
+    model_environment = {"LG_MODEL_TYPE": os.environ.get("LG_MODEL_TYPE") or "logistic"}
     if demo:
         private_environment["MLFLOW_REGISTRY_URI"] = "http://mlflow-demo-registry:5000"
+        # Simulated data only: an operator may name a demo approver. Production XGBoost
+        # promotion goes through the ml-oci workflow, never through a scheduled DAG.
+        for name in ("LG_PROMOTION_APPROVED_BY", "LG_PROMOTION_APPROVAL_ID"):
+            if os.environ.get("LG_DEMO_" + name[3:]):
+                model_environment[name] = os.environ["LG_DEMO_" + name[3:]]
     return DockerOperator(
         task_id=task_id,
         doc_md=DOCS[task_id],
@@ -169,6 +175,7 @@ def ml_task(task_id, *, demo, mode):
             "MPLCONFIGDIR": "/tmp/learnguard-matplotlib",
             "MLFLOW_TRACKING_URI": "http://mlflow:5000",
             "MLFLOW_EXPERIMENT_NAME": "learnguard-demo" if demo else "learnguard-early-warning",
+            **model_environment,
         },
         private_environment=private_environment,
         mounts=mounts,
