@@ -3,10 +3,11 @@
 #   seed_demo.sh dirs    <data_root>                     create the demo artifact directories
 #   seed_demo.sh ensure  <data_root> <ml_image> <repo>   train a simulator champion if none exists
 #   seed_demo.sh restore <data_root>                     point the demo back at its seed champion
+#   seed_demo.sh rollback <data_root> <ml_image> <repo>  return the demo to its previous champion
 # Production artifacts are never read or written.
 set -euo pipefail
 
-usage() { sed -n '2,6p' "$0" >&2; exit 2; }
+usage() { sed -n '2,7p' "$0" >&2; exit 2; }
 
 action="${1:-}"
 data_root="${2:-}"
@@ -24,6 +25,24 @@ has_champion() { jq -e '.current_release.release_id | strings | length > 0' "$1"
 publish() { # source target
   install -m 0644 -o 10001 -g 10001 "$1" "$releases/.pointer.tmp"
   mv -f -- "$releases/.pointer.tmp" "$2"
+}
+
+# run_ml <image> <repo> <script> args...: one ML container that only sees the demo artifacts.
+run_ml() {
+  local image="$1" repo="$2" script="$3"
+  shift 3
+  docker run --rm --name "lg-demo-ml-$$" --user 10001:10001 --network lg_backend_net \
+    --memory 8g --cpus 2 --security-opt no-new-privileges:true \
+    -v "$demo_dir:/mnt/data/artifacts" \
+    -v "$repo/deploy/ml:/opt/learnguard/deploy/ml:ro" \
+    -e MPLCONFIGDIR=/tmp/learnguard-matplotlib \
+    -e "LEARNGUARD_CUTOFF_DAY=${LEARNGUARD_CUTOFF_DAY:-27}" \
+    -e MLFLOW_TRACKING_URI=http://mlflow:5000 \
+    -e MLFLOW_REGISTRY_URI=http://mlflow-demo-registry:5000 \
+    -e MLFLOW_EXPERIMENT_NAME=learnguard-demo \
+    -e "LG_ML_IMAGE=$image" \
+    --entrypoint python "$image" "/opt/learnguard/deploy/ml/$script" \
+    --artifacts-dir /mnt/data/artifacts "$@"
 }
 
 case "$action" in
@@ -56,21 +75,15 @@ case "$action" in
     # interrupted seed): it cannot score simulator replays, so bootstrap again.
     rm -f -- "$pointer"
     run_id="demo-seed-$(date -u +%Y%m%dT%H%M%SZ)-$$"
-    docker run --rm --name "lg-demo-seed-$$" --user 10001:10001 --network lg_backend_net \
-      --memory 8g --cpus 2 --security-opt no-new-privileges:true \
-      -v "$demo_dir:/mnt/data/artifacts" \
-      -v "$repo/deploy/ml:/opt/learnguard/deploy/ml:ro" \
-      -e MPLCONFIGDIR=/tmp/learnguard-matplotlib \
-      -e "LEARNGUARD_CUTOFF_DAY=${LEARNGUARD_CUTOFF_DAY:-27}" \
-      -e MLFLOW_TRACKING_URI=http://mlflow:5000 \
-      -e MLFLOW_REGISTRY_URI=http://mlflow-demo-registry:5000 \
-      -e MLFLOW_EXPERIMENT_NAME=learnguard-demo \
-      -e "LG_ML_IMAGE=$image" \
-      --entrypoint python "$image" /opt/learnguard/deploy/ml/seed_demo_champion.py \
-      --artifacts-dir /mnt/data/artifacts --run-id "$run_id"
+    run_ml "$image" "$repo" seed_demo_champion.py --run-id "$run_id"
     has_champion "$pointer" || { echo "The demo seed run did not publish a champion." >&2; exit 1; }
     publish "$pointer" "$seed_pointer"
     echo "[seed-demo] seeded $(jq -r '.current_release.release_id' "$pointer")"
+    ;;
+  rollback)
+    [[ $# == 4 ]] || usage
+    has_champion "$pointer" || { echo "No demo champion to roll back." >&2; exit 1; }
+    run_ml "$3" "$4" retrain_pipeline.py --mode rollback
     ;;
   *) usage ;;
 esac

@@ -11,6 +11,10 @@ Usage: demo.sh <command> [args]
   doctor       Read-only go/no-go check (exits non-zero if any required check fails)
   reset [all|RUN_ID]
   scenario <name> [--week N] [--magnitude X] [--run-id ID]
+  run <case> [--run-id ID] [--yes]
+        one self-checking demo case: prints expected vs observed, exits non-zero on mismatch.
+        baseline | drift-no-labels | late-labels | bad-feed | gate-rejection | promotion | rollback
+        | service-recovery (stops the API container for a moment, so it needs --yes)
   journey-prep
   llm-fail on|off
   fault api|db|frontend [--crash] --yes
@@ -31,6 +35,7 @@ llm_fail_mode=""
 fault_target=""
 fault_yes=false
 fault_crash=false
+demo_case=""
 
 case "$action" in
   -h|--help) usage; exit 0 ;;
@@ -66,6 +71,27 @@ case "$action" in
       run_id="demo-$(date -u +%Y%m%dT%H%M%S)-${BASHPID}"
     fi
     [[ "$run_id" != all && "$run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]] || fail "Invalid or reserved run ID."
+    ;;
+  run)
+    demo_case="${2:-}"
+    case "$demo_case" in
+      baseline|drift-no-labels|late-labels|bad-feed|gate-rejection|promotion|rollback|service-recovery) ;;
+      *) fail "Unknown demo case. $(usage)" ;;
+    esac
+    shift 2
+    while (( $# )); do
+      case "$1" in
+        --run-id) [[ -n "${2:-}" ]] || fail "$(usage)"; run_id="$2"; shift 2 ;;
+        --yes) fault_yes=true; shift ;;
+        *) fail "$(usage)" ;;
+      esac
+    done
+    [[ -n "$run_id" ]] || run_id="case-${demo_case}-$(date -u +%m%dT%H%M%S)-${BASHPID}"
+    # Room is left for the "labels-" prefix of a label-triggered run.
+    [[ "$run_id" != all && "$run_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,55}$ ]] || fail "Invalid or reserved run ID."
+    if [[ "$demo_case" == service-recovery && "$fault_yes" != true ]]; then
+      fail "REFUSED: service-recovery stops the API container; re-run with --yes."
+    fi
     ;;
   llm-fail)
     [[ $# == 2 ]] || fail "$(usage)"
@@ -117,8 +143,14 @@ log="$(mktemp "$log_dir/demo-$action-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX.log")"
 cleanup_files=()
 exec 3>&1
 exec >>"$log" 2>&1
+schedule_before=""
+stopped_container=""
 on_exit() {
   local rc=$?
+  # Undo what an interrupted demo case changed.
+  [[ -z "$stopped_container" ]] || docker start "$stopped_container" || true
+  [[ -z "$schedule_before" ]] ||
+    docker exec lg-airflow-scheduler airflow variables set demo_schedule_enabled "$schedule_before" || true
   if (( ${#cleanup_files[@]} > 0 )); then
     rm -f -- "${cleanup_files[@]}"
   fi
@@ -275,6 +307,237 @@ print_urls() {
   else
     echo "UI paths: /grafana/ /mlflow/ /airflow/ /kafka/ (use the production HTTPS hostname)" >&3
   fi
+}
+
+require_producer() {
+  if ! docker exec lg-stream-producer test -f /tmp/lg-stream-venv/ready; then
+    echo "[demo] Stream producer is not ready. Check demo status and the producer logs." >&3
+    exit 1
+  fi
+}
+
+# run_state <dag_run_id> -> state of that retraining DAG run, or "absent".
+run_state() {
+  docker exec lg-airflow-scheduler airflow dags list-runs "$dag_id" --output json |
+    jq -er --arg id "$1" '[.[] | select(.run_id == $id) | .state][0] // "absent"'
+}
+
+# start_replay <scenario> <run_id> <conf_json>: trigger the DAG, then replay its cohort.
+start_replay() {
+  docker exec lg-airflow-scheduler airflow dags trigger "$dag_id" --run-id "$2" --conf "$3"
+  printf '[demo] Scheduled %s id=%s log=%s\n' "$1" "$2" "$log" >&3
+  # The sensor expects an immutable manifest for this ID. Replay simulated OULAD
+  # only after the scheduler accepts the corresponding run.
+  docker exec lg-stream-producer /tmp/lg-stream-venv/bin/python /opt/learnguard/streaming/producer.py \
+    --source simulator --scenario "$1" --run-id "$2" --weeks 4 \
+    --drift-week "${week:-3}" --drift-magnitude "${magnitude:-1.0}"
+  printf '[demo] Stream replay sent for id=%s\n' "$2" >&3
+}
+
+recover_core() {
+  health_timeout="${LG_HEALTH_TIMEOUT:-60}"
+  for container in "${core_containers[@]}"; do
+    running="$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || echo missing)"
+    if [[ "$running" == "missing" ]]; then
+      printf '[demo] WARNING: container %s not found; skipping.\n' "$container" >&3
+      continue
+    fi
+    if [[ "$running" != "true" ]]; then
+      printf '[demo] Starting stopped container %s...\n' "$container" >&3
+      docker start "$container"
+    else
+      printf '[demo] Container %s is already running.\n' "$container" >&3
+    fi
+    waited=0
+    while true; do
+      state="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container" 2>/dev/null || echo unknown)"
+      if [[ "$state" == "healthy" || "$state" == "running" ]]; then
+        printf '[demo] Container %s is %s.\n' "$container" "$state" >&3
+        break
+      fi
+      if (( waited >= health_timeout )); then
+        printf '[demo] Timed out waiting for %s to become healthy (last state: %s).\n' "$container" "$state" >&3
+        exit 1
+      fi
+      sleep 1
+      waited=$((waited + 1))
+    done
+  done
+  echo "[demo] Recovery complete: core containers are healthy." >&3
+}
+
+# --- self-checking demo cases ------------------------------------------------
+mismatches=0
+expect() { # name expected observed
+  local verdict=OK
+  if [[ "$2" != "$3" ]]; then verdict=MISMATCH; mismatches=$((mismatches + 1)); fi
+  printf '  %-34s expected=%-28s observed=%-28s %s\n' "$1" "$2" "$3" "$verdict" >&3
+}
+
+demo_artifacts() { printf '%s/artifacts-demo' "$LG_DATA_ROOT"; }
+champion_id() { jq -r '.current_release.release_id // "none"' "$(demo_artifacts)/model-releases/active_release.json" 2>/dev/null || echo none; }
+manifest_field() { jq -r "$2" "$LG_DATA_ROOT/lake/manifests/$1.json" 2>/dev/null || echo missing; }
+# Airflow derives ML run ids and the notification receipt from this token (airflow/dags/lg_dag.py).
+run_token() { printf '%s' "$dag_id:$1" | sha256sum | cut -c1-20; }
+outcome_of() { jq -r '.event.status // "missing"' "$(demo_artifacts)/demo-notifications/$(run_token "$1").json" 2>/dev/null || echo missing; }
+ml_field() { # dag_run_id task field
+  jq -rs --arg prefix "af-$(run_token "$1")-$2-" --arg field "$3" \
+    '[.[] | select(.run_id | startswith($prefix))] | last | .[$field] // "missing"' \
+    "$(demo_artifacts)/pipeline-runs/history.jsonl" 2>/dev/null || echo missing
+}
+
+wait_run() { # dag_run_id -> final state, or the last seen state after the timeout
+  local state=absent deadline=$((SECONDS + ${LG_SCENARIO_TIMEOUT:-900}))
+  while true; do
+    state="$(run_state "$1" || echo unknown)"
+    [[ "$state" != success && "$state" != failed ]] || break
+    (( SECONDS < deadline )) || break
+    sleep "${LG_POLL_SECONDS:-10}"
+  done
+  printf '%s' "$state"
+}
+
+seed_tool() { # action args... (seed_demo.sh under the ML lock)
+  local cutoff_day
+  cutoff_day="$(get_env LEARNGUARD_CUTOFF_DAY)"
+  lock_ml
+  "${SUDO[@]}" env "LEARNGUARD_CUTOFF_DAY=${cutoff_day:-27}" bash "$repo/airflow/config/seed_demo.sh" "$@"
+  exec {ml_lock_fd}>&-
+}
+
+# Every model case starts from the seed champion, with no other demo run in flight.
+prepare_case() {
+  require_producer
+  schedule_before="$(docker exec lg-airflow-scheduler airflow variables get demo_schedule_enabled | tr -d '[:space:]')"
+  docker exec lg-airflow-scheduler airflow variables set demo_schedule_enabled false
+  active="$(docker exec lg-airflow-scheduler airflow dags list-runs "$dag_id" --output json |
+    jq -er '[.[] | select(.state == "running" or .state == "queued")] | length')"
+  [[ "$active" == 0 ]] || { echo "[demo] $active demo run(s) still active; retry when they finish." >&3; exit 75; }
+  [[ "$(run_state "$run_id")" == absent ]] || { echo "[demo] Run ID $run_id was already used." >&3; exit 1; }
+  seed_tool restore "$LG_DATA_ROOT"
+  champion_start="$(champion_id)"
+}
+
+replay_case() { # scenario labels
+  local conf
+  conf="$(jq -nc --arg scenario "$1" --arg id "$run_id" --arg labels "$2" \
+    '{scenario:$scenario, sim_run_id:$id, labels:$labels, force_retrain:($scenario == "rejected_challenger_guard")}')"
+  start_replay "$1" "$run_id" "$conf"
+  state="$(wait_run "$run_id")"
+  printf '[demo] Expected vs observed for run %s\n' "$run_id" >&3
+  expect dag_run success "$state"
+}
+
+check_champion_kept() {
+  expect champion "$champion_start" "$(champion_id)"
+}
+
+check_promotion() { # dag_run_id
+  local now
+  now="$(champion_id)"
+  expect drift_decision DRIFT_RETRAIN_RECOMMENDED "$(ml_field "$1" drift_check drift_status)"
+  expect outcome promoted "$(outcome_of "$1")"
+  expect champion "release-af-$(run_token "$1")-retrain-1" "$now"
+  expect lineage_replay_id "$run_id" "$(ml_field "$1" retrain replay_run_id)"
+}
+
+check_drift_without_labels() {
+  expect cohort complete "$(manifest_field "$run_id" .status)"
+  expect drift_decision WARN_MONITOR "$(ml_field "$run_id" drift_check drift_status)"
+  expect outcome no_action "$(outcome_of "$run_id")"
+  check_champion_kept
+}
+
+run_demo_case() {
+  local labelled promoted image
+  case "$demo_case" in
+    baseline)
+      prepare_case
+      replay_case baseline_no_drift available
+      expect cohort complete "$(manifest_field "$run_id" .status)"
+      expect drift_decision NO_DRIFT "$(ml_field "$run_id" drift_check drift_status)"
+      expect outcome no_action "$(outcome_of "$run_id")"
+      check_champion_kept
+      ;;
+    drift-no-labels)
+      prepare_case
+      replay_case gradual_covariate_drift pending
+      check_drift_without_labels
+      ;;
+    late-labels)
+      prepare_case
+      replay_case gradual_covariate_drift pending
+      check_drift_without_labels
+      (( mismatches == 0 )) || return 0
+      labelled="labels-$run_id"
+      docker exec lg-airflow-scheduler python /opt/airflow/dags/lg_labels.py "$run_id"
+      printf '[demo] Labels arrived for %s; waiting for run %s\n' "$run_id" "$labelled" >&3
+      expect label_triggered_run success "$(wait_run "$labelled")"
+      check_promotion "$labelled"
+      ;;
+    bad-feed)
+      prepare_case
+      replay_case corrupted_feed_quarantine available
+      expect cohort quarantined "$(manifest_field "$run_id" .status)"
+      expect dead_letters_recorded true "$(manifest_field "$run_id" '.counts.dlq > 0')"
+      expect outcome quarantined "$(outcome_of "$run_id")"
+      check_champion_kept
+      ;;
+    gate-rejection)
+      prepare_case
+      replay_case rejected_challenger_guard available
+      expect ml_outcome rejected "$(ml_field "$run_id" retrain outcome)"
+      expect outcome rejected "$(outcome_of "$run_id")"
+      check_champion_kept
+      ;;
+    promotion)
+      prepare_case
+      replay_case gradual_covariate_drift available
+      check_promotion "$run_id"
+      ;;
+    rollback)
+      image="$(get_env LG_ML_IMAGE)"
+      [[ -n "$image" ]] || fail "LG_ML_IMAGE is not set in the production .env."
+      prepare_case
+      replay_case gradual_covariate_drift available
+      check_promotion "$run_id"
+      (( mismatches == 0 )) || return 0
+      promoted="$(champion_id)"
+      seed_tool rollback "$LG_DATA_ROOT" "$image" "$repo"
+      expect champion_after_rollback "$champion_start" "$(champion_id)"
+      expect lineage_rolled_back_from "$promoted" \
+        "$(jq -r '.current_release.rolled_back_from // "missing"' "$(demo_artifacts)/model-releases/active_release.json")"
+      seed_tool rollback "$LG_DATA_ROOT" "$image" "$repo"
+      expect champion_after_repeat "$champion_start" "$(champion_id)"
+      ;;
+    service-recovery)
+      resolve_urls
+      printf '[demo] Expected vs observed for the API outage drill\n' >&3
+      expect api_before 200 "$(api_health_code)"
+      expect_state() { docker inspect --format '{{.State.Status}}' lg-api 2>/dev/null || echo missing; }
+      stopped_container=lg-api
+      docker stop lg-api
+      expect api_container_after_fault exited "$(expect_state)"
+      expect api_reachable_after_fault false "$([[ "$(api_health_code)" == 200 ]] && echo true || echo false)"
+      recover_core
+      stopped_container=""
+      expect api_container_after_recovery running "$(expect_state)"
+      expect api_after_recovery 200 "$(wait_api)"
+      ;;
+  esac
+}
+
+api_health_code() {
+  curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "${api_base}/api/health" 2>/dev/null || true
+}
+wait_api() { # the proxy can lag the container healthcheck
+  local code deadline=$((SECONDS + ${LG_HEALTH_TIMEOUT:-60}))
+  while true; do
+    code="$(api_health_code)"
+    if [[ "$code" == 200 ]] || (( SECONDS >= deadline )); then break; fi
+    sleep 2
+  done
+  printf '%s' "$code"
 }
 
 case "$action" in
@@ -501,13 +764,9 @@ SQL
     printf '[demo] Reset scope=%s log=%s\n' "$run_id" "$log" >&3
     ;;
   scenario)
-    if ! docker exec lg-stream-producer test -f /tmp/lg-stream-venv/ready; then
-      echo "[demo] Stream producer is not ready. Check demo status and the producer logs." >&3
-      exit 1
-    fi
-    ran="$(docker exec lg-airflow-scheduler airflow dags list-runs "$dag_id" --output json |
-      jq -er --arg id "$run_id" 'any(.[]; .run_id == $id) | tostring')"
-    if [[ "$ran" == true ]]; then
+    require_producer
+    ran="$(run_state "$run_id")"
+    if [[ "$ran" != absent ]]; then
       printf '[demo] DAG run already exists id=%s log=%s\n' "$run_id" "$log" >&3
       print_urls
       exit 0
@@ -518,17 +777,17 @@ SQL
       + (if $week == "" then {} else {drift_week:($week | tonumber)} end)
       + (if $magnitude == "" then {} else {drift_magnitude:($magnitude | tonumber)} end)
     ')"
-    docker exec lg-airflow-scheduler airflow dags trigger "$dag_id" --run-id "$run_id" --conf "$conf"
-
-    printf '[demo] Scheduled %s id=%s log=%s\n' "$scenario" "$run_id" "$log" >&3
-    # The sensor expects an immutable manifest for this ID. Replay simulated OULAD
-    # only after the scheduler accepts the corresponding run.
-    docker exec lg-stream-producer /tmp/lg-stream-venv/bin/python /opt/learnguard/streaming/producer.py \
-      --source simulator --scenario "$scenario" --run-id "$run_id" --weeks 4 \
-      --drift-week "${week:-3}" --drift-magnitude "${magnitude:-1.0}"
-    printf '[demo] Stream replay sent for id=%s\n' "$run_id" >&3
+    start_replay "$scenario" "$run_id" "$conf"
     print_urls
     echo "Follow the run ID in Airflow Graph, then check Kafka pipeline events and Grafana/MLflow." >&3
+    ;;
+  run)
+    run_demo_case
+    if (( mismatches > 0 )); then
+      printf '[demo] CASE %s: FAIL (%d mismatch(es)) log=%s\n' "$demo_case" "$mismatches" "$log" >&3
+      exit 1
+    fi
+    printf '[demo] CASE %s: PASS log=%s\n' "$demo_case" "$log" >&3
     ;;
   journey-prep)
     resolve_urls
@@ -646,35 +905,7 @@ YAML
     fi
     ;;
   recover)
-    health_timeout="${LG_HEALTH_TIMEOUT:-60}"
-    for container in "${core_containers[@]}"; do
-      running="$(docker inspect --format '{{.State.Running}}' "$container" 2>/dev/null || echo missing)"
-      if [[ "$running" == "missing" ]]; then
-        printf '[demo] WARNING: container %s not found; skipping.\n' "$container" >&3
-        continue
-      fi
-      if [[ "$running" != "true" ]]; then
-        printf '[demo] Starting stopped container %s...\n' "$container" >&3
-        docker start "$container"
-      else
-        printf '[demo] Container %s is already running.\n' "$container" >&3
-      fi
-      waited=0
-      while true; do
-        state="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$container" 2>/dev/null || echo unknown)"
-        if [[ "$state" == "healthy" || "$state" == "running" ]]; then
-          printf '[demo] Container %s is %s.\n' "$container" "$state" >&3
-          break
-        fi
-        if (( waited >= health_timeout )); then
-          printf '[demo] Timed out waiting for %s to become healthy (last state: %s).\n' "$container" "$state" >&3
-          exit 1
-        fi
-        sleep 1
-        waited=$((waited + 1))
-      done
-    done
-    echo "[demo] Recovery complete: core containers are healthy." >&3
+    recover_core
     ;;
   health)
     resolve_urls
