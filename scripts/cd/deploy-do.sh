@@ -7,7 +7,8 @@
 # Execution Flow:
 #   1. Validates environment and target container image digests (`@sha256:...` or explicit tags)
 #   2. Saves currently running non-placeholder image references to `last_good_release.env`
-#   3. Executes pre-deployment PostgreSQL snapshot via `backup-db.sh`
+#   3. Executes pre-deployment PostgreSQL snapshot via `backup-db.sh`; a failed backup aborts the
+#      deploy unless this is a first install (no known-good release and no rows in any table)
 #   4. Pulls target images from GHCR (including `ml-worker` batch image)
 #   5. Runs database migration (`db-migrate`: Alembic upgrade head) & idempotent role grants
 #   6. Performs rolling update of `api` and `frontend` services
@@ -16,7 +17,7 @@
 #   9. Automatically invokes `rollback-do.sh` if healthcheck or smoke test fails!
 #
 # Usage:
-#   ./deploy-do.sh [--dry-run] [--skip-backup] [--tls] [--api-image <img@sha256:...>] [--fe-image <img@sha256:...>] [--ml-image <img@sha256:...>]
+#   ./deploy-do.sh [--dry-run] [--skip-backup] [--tls] [--defer-last-good] [--api-image <img@sha256:...>] [--fe-image <img@sha256:...>] [--ml-image <img@sha256:...>]
 # =============================================================================
 set -euo pipefail
 
@@ -31,6 +32,7 @@ LAST_GOOD_FILE="${COMPOSE_DIR}/last_good_release.env"
 DRY_RUN=false
 SKIP_BACKUP=false
 ENABLE_TLS_ARG=false
+DEFER_LAST_GOOD=false
 ARG_API_IMAGE=""
 ARG_FE_IMAGE=""
 ARG_ML_IMAGE=""
@@ -47,6 +49,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --tls)
       ENABLE_TLS_ARG=true
+      shift
+      ;;
+    --defer-last-good)
+      # The caller promotes ${LAST_GOOD_FILE}.pending after its own external check.
+      DEFER_LAST_GOOD=true
       shift
       ;;
     --api-image)
@@ -197,10 +204,26 @@ if [[ "${DEMO_ENABLED}" == "true" ]]; then
   COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.demo-stream.yml" -f "${COMPOSE_DIR}/docker-compose.demo-airflow.yml" --profile demo)
 fi
 
+# The observability overlay may declare helper services. Name them so they are pulled, started and
+# health-gated rather than left to depends_on.
+MLOPS_CONTAINERS=(lg-mlflow lg-ml-exporter lg-prometheus lg-alertmanager lg-grafana lg-node-exporter lg-cadvisor)
+if [[ "${MLOPS_ENABLED}" == "true" && "${DRY_RUN}" == "false" ]]; then
+  DECLARED_SERVICES="$("${COMPOSE_CMD[@]}" config --services)"
+  for svc in db-stats alert-relay; do
+    if grep -qx -- "${svc}" <<<"${DECLARED_SERVICES}"; then
+      MLOPS_SERVICES+=("${svc}")
+      MLOPS_CONTAINERS+=("lg-${svc}")
+    fi
+  done
+fi
+
 # -----------------------------------------------------------------------------
 # 1. Record current release into last_good_release.env before modifying stack
 # -----------------------------------------------------------------------------
 log "1/7 Checking previous known-good release pointers in ${LAST_GOOD_FILE}..."
+HAD_LAST_GOOD=false
+[[ ! -s "${LAST_GOOD_FILE}" ]] || HAD_LAST_GOOD=true
+[[ "${DRY_RUN}" == "true" ]] || rm -f "${LAST_GOOD_FILE}.pending"
 # The pointer is promoted only after a deploy passes its smoke test (end of this script). It is
 # seeded here only when it does not exist yet: .env is overwritten with the target images before
 # they are pulled, so after a failed deploy it holds images that never ran and must not become
@@ -223,6 +246,50 @@ EOF
   fi
 else
   log "[DRY-RUN] Would save LG_API_IMAGE, LG_FE_IMAGE, LG_ML_IMAGE to ${LAST_GOOD_FILE} (unless placeholder)"
+fi
+
+wait_postgres_healthy() { # up to 60s
+  local status
+  for _ in $(seq 1 30); do
+    status="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}starting{{end}}' lg-postgres 2>/dev/null || echo "starting")"
+    [[ "${status}" != "healthy" ]] || return 0
+    sleep "${LG_POLL_SECONDS:-2}"
+  done
+  return 1
+}
+
+# True only when every table outside the system schemas is empty (a failed query is not "empty").
+database_is_empty() {
+  local rows
+  rows="$(docker exec lg-postgres psql -U "${POSTGRES_ADMIN_USER:-lgadmin}" -d "${POSTGRES_DB:-learnguard}" -tAc \
+    "select coalesce(sum((xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %I.%I', schemaname, tablename), false, true, '')))[1]::text::bigint), 0) from pg_tables where schemaname not in ('pg_catalog', 'information_schema')" 2>/dev/null)" || return 1
+  [[ "${rows//[[:space:]]/}" == "0" ]]
+}
+
+# -----------------------------------------------------------------------------
+# 2. Pre-deployment Database Backup (before .env or any container changes)
+# -----------------------------------------------------------------------------
+if [[ "${SKIP_BACKUP}" == "false" ]]; then
+  log "2/7 Running pre-deployment PostgreSQL backup..."
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    "${SCRIPT_DIR}/backup-db.sh" --dry-run --compose-dir "${COMPOSE_DIR}"
+  else
+    # On a first install or after a reboot postgres may not run yet; never recreate a running one here.
+    if [[ "$(docker inspect --format='{{.State.Running}}' lg-postgres 2>/dev/null || echo false)" != "true" ]]; then
+      "${COMPOSE_CMD[@]}" up -d --no-recreate postgres || log "ERROR: Could not start postgres for the backup."
+      wait_postgres_healthy || log "ERROR: postgres did not become healthy for the backup."
+    fi
+    if ! "${SCRIPT_DIR}/backup-db.sh" --compose-dir "${COMPOSE_DIR}"; then
+      if [[ "${HAD_LAST_GOOD}" == "false" ]] && database_is_empty; then
+        log "WARNING: Backup failed on a first install with an empty database; continuing."
+      else
+        log "ERROR: Pre-deploy backup failed; aborting before any image or migration change."
+        exit 1
+      fi
+    fi
+  fi
+else
+  log "2/7 Skipping pre-deployment database backup (--skip-backup)."
 fi
 
 # Safely update key=value pairs without sed delimiter/backreference hazards
@@ -267,20 +334,6 @@ trigger_auto_rollback() {
 }
 
 # -----------------------------------------------------------------------------
-# 2. Pre-deployment Database Backup
-# -----------------------------------------------------------------------------
-if [[ "${SKIP_BACKUP}" == "false" ]]; then
-  log "2/7 Running pre-deployment PostgreSQL backup..."
-  if [[ "${DRY_RUN}" == "true" ]]; then
-    "${SCRIPT_DIR}/backup-db.sh" --dry-run --compose-dir "${COMPOSE_DIR}"
-  else
-    "${SCRIPT_DIR}/backup-db.sh" --compose-dir "${COMPOSE_DIR}" || log "WARNING: Pre-deploy backup skipped (postgres container not running yet)."
-  fi
-else
-  log "2/7 Skipping pre-deployment database backup (--skip-backup)."
-fi
-
-# -----------------------------------------------------------------------------
 # 3. Pull Immutable Container Images
 # -----------------------------------------------------------------------------
 log "3/7 Pulling container images from registry..."
@@ -301,20 +354,7 @@ log "4/7 Starting PostgreSQL and executing Alembic migrations + least-privilege 
 if [[ "${DRY_RUN}" == "false" ]]; then
   "${COMPOSE_CMD[@]}" up -d postgres
 
-  # Wait up to 60s for postgres healthcheck
-  PG_HEALTHY=false
-  for _ in $(seq 1 30); do
-    STATUS="$(docker inspect --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}starting{{end}}' lg-postgres 2>/dev/null || echo "starting")"
-    if [[ "${STATUS}" == "healthy" ]]; then
-      PG_HEALTHY=true
-      break
-    fi
-    sleep 2
-  done
-
-  if [[ "${PG_HEALTHY}" != "true" ]]; then
-    trigger_auto_rollback "postgres_healthcheck_timeout"
-  fi
+  wait_postgres_healthy || trigger_auto_rollback "postgres_healthcheck_timeout"
 
   # Re-apply idempotent init-db.sh to guarantee ml_predictions & default privileges before Alembic
   "${COMPOSE_CMD[@]}" exec -T postgres bash /docker-entrypoint-initdb.d/10-init-db.sh \
@@ -332,10 +372,11 @@ fi
 # -----------------------------------------------------------------------------
 log "5/7 Performing rolling update of api and frontend containers..."
 if [[ "${DRY_RUN}" == "false" ]]; then
-  "${COMPOSE_CMD[@]}" up -d --remove-orphans api frontend \
+  # No --remove-orphans: it can delete demo containers that belong to overlays not loaded here.
+  "${COMPOSE_CMD[@]}" up -d api frontend \
     || trigger_auto_rollback "compose_up_api_frontend"
 else
-  log "[DRY-RUN] Would run: ${COMPOSE_CMD[*]} up -d --remove-orphans api frontend"
+  log "[DRY-RUN] Would run: ${COMPOSE_CMD[*]} up -d api frontend"
 fi
 
 # -----------------------------------------------------------------------------
@@ -397,16 +438,19 @@ else
   fi
 fi
 
-# The smoke test passed: only now do these images become the rollback target.
+# The smoke test passed: only now do these images become the rollback target (or, with
+# --defer-last-good, a pending pointer that the caller promotes after the HTTPS check).
 if [[ "${DRY_RUN}" == "false" ]]; then
-  cat > "${LAST_GOOD_FILE}" <<EOF
+  RECORD_FILE="${LAST_GOOD_FILE}"
+  [[ "${DEFER_LAST_GOOD}" != "true" ]] || RECORD_FILE="${LAST_GOOD_FILE}.pending"
+  cat > "${RECORD_FILE}" <<EOF
 # Saved automatically by deploy-do.sh after a successful deploy at $(date -u +"%Y-%m-%dT%H:%M:%SZ")
 LG_API_IMAGE=${TARGET_API_IMAGE}
 LG_FE_IMAGE=${TARGET_FE_IMAGE}
 LG_ML_IMAGE=${TARGET_ML_IMAGE}
 EOF
-  chmod 0600 "${LAST_GOOD_FILE}"
-  log "Recorded the deployed images as the last known-good release."
+  chmod 0600 "${RECORD_FILE}"
+  log "Recorded the deployed images in ${RECORD_FILE##*/}."
 fi
 
 wait_containers_healthy() {
@@ -443,7 +487,7 @@ if [[ "${MLOPS_ENABLED}" == "true" ]]; then
   else
     log "Ensuring always-on MLOps services are running..."
     "${COMPOSE_CMD[@]}" up -d "${MLOPS_SERVICES[@]}"
-    wait_containers_healthy 120 lg-mlflow lg-ml-exporter lg-prometheus lg-alertmanager lg-grafana lg-node-exporter lg-cadvisor \
+    wait_containers_healthy 120 "${MLOPS_CONTAINERS[@]}" \
       || { log "ERROR: MLOps stack health gate failed (core production app remains live and healthy)."; exit 1; }
   fi
 fi

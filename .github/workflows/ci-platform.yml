@@ -10,12 +10,14 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call: # release-oci.yml gates the deploy on these jobs
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-platform-${{ github.ref }}
+  # github.workflow is the caller's name under workflow_call, so a release never cancels push CI.
+  group: ci-platform-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -45,7 +47,9 @@ jobs:
           done
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -x scripts/do/*.sh scripts/cd/*.sh deploy/digitalocean/*.sh
+            shellcheck scripts/oci/ml-incident-vm.sh
           fi
+          bash -n scripts/oci/ml-incident-vm.sh
 
       - name: Run Ruff lint on MLOps orchestrator and platform test suite
         run: |
@@ -108,24 +112,43 @@ jobs:
         with:
           path: learnguard-platform
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read upstream pins from deploy/releases/sources.yaml (same pins as the release)
+        id: pins
+        working-directory: learnguard-platform
+        run: |
+          python -m pip install --quiet pyyaml
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import re
+          from pathlib import Path
+
+          import yaml
+
+          components = yaml.safe_load(Path("deploy/releases/sources.yaml").read_text(encoding="utf-8"))["components"]
+          for name in ("ml", "api"):
+              ref = str(components[name]["ref"])
+              if not re.fullmatch(r"[0-9a-f]{40}", ref):
+                  raise SystemExit(f"components.{name}.ref must be a 40-hex commit SHA")
+              print(f"{name}={ref}")
+          PY
+
       - name: Checkout Data-ML-MLOPS (sibling repo if available or remote)
         uses: actions/checkout@v4
         with:
           repository: ntk223/Data-ML-MLOPS
-          ref: 72c96cdfde4bbf084cc68ede500aa4f0c4e3decf
+          ref: ${{ steps.pins.outputs.ml }}
           path: Data-ML-MLOPS
 
       - name: Checkout BE-MLOPS (sibling repo if available or remote)
         uses: actions/checkout@v4
         with:
           repository: ntk223/BE-MLOPS
-          ref: a2bae92603aea5796de03267f32cc55589dfd9d0
+          ref: ${{ steps.pins.outputs.api }}
           path: BE-MLOPS
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Install dependencies and sibling packages
         run: |
@@ -141,4 +164,22 @@ jobs:
       - name: Execute Platform Contract, Behavioral, and Drift/Retraining Test Suites
         working-directory: learnguard-platform
         run: |
-          pytest -v tests/
+          pytest -v tests/ --ignore=tests/airflow
+
+  # Airflow DAG tests need apache-airflow, which must not share the environment above.
+  test-airflow-dags:
+    name: "L2 Gates: Airflow DAG tests"
+    runs-on: ubuntu-latest
+    needs: [lint-and-validate]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Airflow
+        run: |
+          python -m pip install \
+            'apache-airflow[docker]==3.4.0' apache-airflow-providers-standard \
+            --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt
+      - name: Run Airflow DAG tests
+        run: python -I -m unittest discover -s tests/airflow -v

@@ -12,7 +12,8 @@
 # Steps: flock -> clone/fetch/checkout <sha> in $LG_BASE/repo -> rsync deploy/ + scripts/
 #        into $LG_BASE (never .env, last_good_release.env, data/) -> bootstrap-app.sh --phase env
 #        -> deploy-do.sh (guard, backup, migrate, rolling update, smoke, auto-rollback)
-#        -> bootstrap-app.sh --phase tls -> HTTPS check on https://<host>/healthz.
+#        -> bootstrap-app.sh --phase tls -> HTTPS check on https://<host>/healthz
+#        -> only then promote last_good_release.env.pending to last_good_release.env.
 # Logs:   /var/log/learnguard/deploy-<sha>.log     Status: /var/lib/learnguard/last-deploy.json
 # Exit:   non-zero on any failure (deploy-do.sh rolls back automatically on its own failures).
 #
@@ -142,7 +143,7 @@ sync_repo() {
 
   log "Syncing deploy/, scripts/, and airflow/ into ${LG_BASE} (preserving .env, last_good_release.env, data/)"
   rsync -a --delete-after \
-    --exclude '.env' --exclude 'last_good_release.env' --exclude 'data/' --exclude '.htpasswd' \
+    --exclude '.env' --exclude 'last_good_release.env' --exclude 'last_good_release.env.pending' --exclude 'data/' --exclude '.htpasswd' \
     --exclude '.mlops-credentials' --exclude '.mlops-allowlist.conf' --exclude '.app-accounts' \
     --exclude 'docker-compose.demo-llm-fail.yml' \
     "${repo}/deploy/" "${LG_BASE}/deploy/"
@@ -166,6 +167,13 @@ check_https() {
     sleep 5
   done
   return 1
+}
+
+promote_last_good() {
+  local file="${COMPOSE_DIR}/last_good_release.env"
+  [[ -s "${file}.pending" ]] || die "deploy-do.sh left no pending known-good release"
+  mv -f "${file}.pending" "${file}"
+  log "Recorded the deployed images as the last known-good release."
 }
 
 cleanup_old() {
@@ -227,13 +235,14 @@ main() {
     log "ENABLE_TLS temporarily false so deploy-do.sh smoke test can use http://127.0.0.1:80."
   fi
 
-  "${LG_BASE}/scripts/cd/deploy-do.sh" --compose-dir "${COMPOSE_DIR}" \
+  "${LG_BASE}/scripts/cd/deploy-do.sh" --compose-dir "${COMPOSE_DIR}" --defer-last-good \
     --api-image "${API_IMAGE}" --fe-image "${FE_IMAGE}" --ml-image "${ML_IMAGE}"
 
   "${bootstrap}" --phase tls "${bs_args[@]}"
   TLS_FLIPPED=false   # the tls phase already set ENABLE_TLS=true and re-applied the overlay
 
   check_https || die "HTTPS check failed for https://${HOST}/healthz"
+  promote_last_good
   STATUS="success"
   cleanup_old
 }

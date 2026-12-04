@@ -2,7 +2,7 @@
 # LearnGuard — Release pipeline for Oracle Cloud (OCI) Always Free A1 VM
 #
 #   PR   (paths below)  -> build (arm64) + Trivy scan only. Nothing is pushed or deployed.
-#   push to main        -> build -> scan -> push :<sha> -> resolve @sha256 -> deploy
+#   push to main        -> build -> scan -> push :<sha> -> resolve @sha256 -> platform tests -> deploy
 #                          (environment `production` approval) -> record prod.yaml via PR.
 #   workflow_dispatch   -> same as push; `deploy` input controls the deploy stage.
 #
@@ -234,9 +234,14 @@ jobs:
             echo "- \`${comp}\`: \`${ref}\`" >> "${GITHUB_STEP_SUMMARY}"
           done
 
+  platform-tests:
+    name: Platform tests (gate for deploy)
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/ci-platform.yml
+
   deploy:
     name: Deploy to OCI (production)
-    needs: [resolve]
+    needs: [resolve, platform-tests]
     if: >-
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main')
