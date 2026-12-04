@@ -331,16 +331,19 @@ class RunDeployRestoreTest(unittest.TestCase):
 
 
 REPO = "o/platform"
+GATE = "Platform tests (gate for publication and deploy) / "
 GH_STUB = """#!/usr/bin/env bash
 case "$2" in
-  */jobs*) cat "$STUB_DIR/jobs.json" ;;
   repos/o/platform/actions/runs/42) cat "$STUB_DIR/run.json" ;;
+  repos/o/platform/actions/runs/42/jobs*)cat "$STUB_DIR/jobs.json" ;;
+  repos/o/platform/actions/jobs/*/logs) cat "$STUB_DIR/deploy.log" ;;
+  repos/o/platform/actions/workflows/ci-platform.yml/runs\\?*) cat "$STUB_DIR/ci.json" ;;
   *) exit 1 ;;
 esac
 """
-# `docker buildx imagetools inspect ghcr.io/o/<name>:<sha> ...` -> digest recorded for that tag.
+# A later rebuild moved every per-commit tag: tags must never decide what a release deployed.
 REGISTRY_STUB = """#!/usr/bin/env bash
-cat "$STUB_DIR/$(basename "$4")"
+printf 'sha256:%064d\\n' 0
 """
 
 
@@ -359,6 +362,7 @@ class ManualDeployGateTest(unittest.TestCase):
         executable(self.stubs / "gh", GH_STUB)
         executable(self.stubs / "docker", REGISTRY_STUB)
         self.builds: dict[str, str] = {}
+        self.digits: dict[str, str] = {}
         self.git("init", "-q", "-b", "main")
         self.old = self.release("a")
         self.new = self.release("b")
@@ -398,7 +402,6 @@ class ManualDeployGateTest(unittest.TestCase):
         built = self.commit(f"build {digit}")
         components = {}
         for component, name in (("api", "api"), ("frontend", "fe"), ("ml_batch", "ml")):
-            (self.stubs / f"{name}:{built}").write_text(f"sha256:{digit * 64}\n", encoding="utf-8")
             components[component] = {"image": f"ghcr.io/o/{name}@sha256:{digit * 64}",
                                      "source_repo": "org/repo",
                                      "source_commit": label if label and component == "api" else ref}
@@ -406,17 +409,34 @@ class ManualDeployGateTest(unittest.TestCase):
             {"schema": "release-manifest.v2", "components": components}), encoding="utf-8")
         recorded = self.commit(f"record {digit}\n\nDeployed to OCI by workflow run 42; pinned.")
         self.builds[recorded] = built
+        self.digits[built] = digit
         self.evidence(built)
         return recorded
 
-    def evidence(self, built: str, conclusion: str = "success", deploy: str = "success") -> None:
+    def evidence(self, built: str, gate: str | None = "success", deploy: str = "success",
+                 ci: str | None = None, deployed: str = "", rerun: bool = False) -> None:
+        """What GitHub keeps about release run 42 and the platform CI run of the same commit."""
         (self.stubs / "run.json").write_text(json.dumps({
-            "path": ".github/workflows/release-oci.yml", "conclusion": conclusion, "head_branch": "main",
-            "event": "push", "head_sha": built, "head_repository": {"full_name": REPO}}), encoding="utf-8")
-        jobs = {f"Build & scan ({c}, arm64)": "success" for c in ("api", "ml", "fe")}
-        jobs["Deploy to OCI (production) / deploy"] = deploy
-        (self.stubs / "jobs.json").write_text(json.dumps(
-            {"jobs": [{"name": k, "conclusion": v} for k, v in jobs.items()]}), encoding="utf-8")
+            "path": ".github/workflows/release-oci.yml", "conclusion": "failure" if rerun else "success",
+            "head_branch": "main", "event": "push", "head_sha": built,
+            "head_repository": {"full_name": REPO}}), encoding="utf-8")
+        names = {f"Build & scan ({c}, arm64)": "success" for c in ("api", "ml", "fe")}
+        names["Deploy to OCI (production) / deploy"] = deploy
+        if gate:
+            names[GATE + "L1"] = "success"
+            names[GATE + "L2"] = gate
+        jobs = [{"id": i, "run_attempt": 1, "name": k, "conclusion": v} for i, (k, v) in enumerate(names.items())]
+        if rerun:  # a second attempt rebuilt and failed before deploying
+            jobs.append({"id": 90, "run_attempt": 2, "name": "Build & scan (api, arm64)", "conclusion": "failure"})
+            jobs.append({"id": 91, "run_attempt": 2, "name": "Deploy to OCI (production) / deploy",
+                         "conclusion": "skipped"})
+        (self.stubs / "jobs.json").write_text(json.dumps({"jobs": jobs}), encoding="utf-8")
+        digit = deployed or self.digits[built]
+        (self.stubs / "deploy.log").write_text("".join(
+            f"2026-01-01T00:00:00.0000000Z   {key}_IMAGE: ghcr.io/o/{name}@sha256:{digit * 64}\n"
+            for key, name in (("API", "api"), ("FE", "fe"), ("ML", "ml"))), encoding="utf-8")
+        (self.stubs / "ci.json").write_text(json.dumps({"workflow_runs": [
+            {"head_sha": built, "conclusion": ci}] if ci else []}), encoding="utf-8")
 
     def resolve(self, **env: str) -> tuple[int, str]:
         output = self.repo / "output"
@@ -463,26 +483,45 @@ class ManualDeployGateTest(unittest.TestCase):
                 self.assertNotEqual(rc, 0)
                 self.assertNotIn("api_image", output)
 
-    def test_manual_rollback_is_verified_against_the_selected_release_evidence(self) -> None:
-        # self.old was built from pins that main has since replaced.
+    def accepts(self, **env: str) -> bool:
+        rc, output = self.resolve(**env)
+        self.assertEqual(rc == 0, "api_image=" in output)
+        return rc == 0
+
+    def test_manual_rollback_requires_platform_test_evidence(self) -> None:
         built = self.builds[self.old]
-        for name, broken in (
-            ("recorded", lambda: None),
-            ("failed run", lambda: self.evidence(built, conclusion="failure")),
-            ("never deployed", lambda: self.evidence(built, deploy="skipped")),
-            ("other digest", lambda: (self.stubs / f"api:{built}").write_text("sha256:" + "f" * 64)),
+        # Even a tag that still matches the manifest is not test evidence.
+        executable(self.stubs / "docker", "#!/usr/bin/env bash\necho sha256:" + "a" * 64 + "\n")
+        for name, evidence in (("no gate", {"gate": None}), ("gate failed", {"gate": "failure"}),
+                               ("only another CI run", {"gate": None, "ci": "success"})):
+            with self.subTest(name):
+                self.evidence(built, **evidence)
+                self.assertFalse(self.accepts(MANIFEST_COMMIT=self.old))
+
+    def test_manual_rollback_trusts_the_recording_run_not_the_tag(self) -> None:
+        built = self.builds[self.old]
+        for name, evidence, accepted in (
+            ("tag since overwritten", {}, True),
+            ("later attempt failed", {"rerun": True}, True),
+            ("never deployed", {"deploy": "skipped"}, False),
+            ("run deployed other digests", {"deployed": "0"}, False),
         ):
             with self.subTest(name):
-                self.evidence(built)
-                broken()
-                rc, output = self.resolve(MANIFEST_COMMIT=self.old)
-                self.assertEqual(rc == 0, name == "recorded")
-                self.assertEqual(bool(output), name == "recorded")
-        # An untested source label is refused, except for releases made by the defective recorder.
-        for recorder, digit, accepted in (("(?m)", "e", False), ("(?ms)", "f", True)):
-            with self.subTest(recorder=recorder):
+                self.evidence(built, **evidence)
+                self.assertEqual(self.accepts(MANIFEST_COMMIT=self.old), accepted)
+
+    def test_stale_source_labels_are_accepted_only_for_legacy_releases(self) -> None:
+        # Legacy releases have no gate inside the run: the platform CI run of the same commit counts.
+        for recorder, digit, evidence, accepted in (
+            ("(?m)", "e", {}, False),
+            ("(?ms)", "f", {"gate": None, "ci": "success"}, True),
+            ("(?ms)", "1", {"gate": None, "ci": "failure"}, False),
+            ("(?ms)", "2", {"gate": None}, False),
+        ):
+            with self.subTest(recorder=recorder, digit=digit):
                 commit = self.release(digit, label="9" * 40, recorder=recorder)
-                self.assertEqual(self.resolve(GITHUB_SHA=commit)[0] == 0, accepted)
+                self.evidence(self.builds[commit], **evidence)
+                self.assertEqual(self.accepts(GITHUB_SHA=commit), accepted)
 
     def test_release_recorder_updates_each_component_block(self) -> None:
         jobs = yaml.safe_load((WORKFLOWS / "release-oci.yml").read_text(encoding="utf-8"))["jobs"]

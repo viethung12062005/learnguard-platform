@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Run the ML pipeline (drift -> retrain -> score -> evaluate) ON the VM as lgops, invoked through OCI Run Command.
 #   run-ml.sh --mode auto|detect-only|force-retrain|rollback [--no-deps] [--wait-for-lock] [--champion-report FILE]
-#     [--target-release-id ID] [--expected-champion ID]   (both rollback only)
+#     [--run-id ID]   (not rollback)   [--target-release-id ID] [--expected-champion ID]   (both rollback only)
 #   --expected-champion: refuse the rollback unless ID is still the champion, checked under the ML lock.
-#   --champion-report: write the champion before and after the pipeline run, both read under the ML lock.
+#   --run-id: pipeline run ID for the ml-worker; a promoted release is named release-<ID>.
+#   --champion-report: write the champion before the pipeline run starts, then before and after it, both read under
+#     the ML lock. No file means the worker was never started.
 #   --no-deps: never start or recreate services; fail unless postgres is already running and healthy.
 #   --wait-for-lock: wait up to one hour for the shared ML lock (default: fail immediately).
 # Everything verbose goes to /var/log/learnguard/ml-<mode>-<ts>.log; stdout stays SHORT (Run Command truncates
@@ -20,6 +22,7 @@ LOG_DIR="${LG_LOG_DIR:-/var/log/learnguard}"
 TARGET_RELEASE=""
 EXPECTED_CHAMPION=""
 CHAMPION_REPORT=""
+RUN_ID=""
 DATA_DIR="${LG_BASE}/data"
 OULAD_FILES=(assessments.csv courses.csv studentAssessment.csv studentInfo.csv studentRegistration.csv studentVle.csv vle.csv)
 
@@ -32,7 +35,8 @@ while [[ $# -gt 0 ]]; do
     --target-release-id) TARGET_RELEASE="$2"; shift 2 ;;
     --expected-champion) EXPECTED_CHAMPION="$2"; shift 2 ;;
     --champion-report) CHAMPION_REPORT="$2"; shift 2 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    --run-id) RUN_ID="$2"; shift 2 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -45,6 +49,9 @@ if [[ -n "${TARGET_RELEASE}" ]] && ! [[ "${MODE}" == rollback && "${TARGET_RELEA
 fi
 if [[ -n "${EXPECTED_CHAMPION}" ]] && ! [[ "${MODE}" == rollback && "${EXPECTED_CHAMPION}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
   echo "invalid --expected-champion (rollback mode only)" >&2; exit 2
+fi
+if [[ -n "${RUN_ID}" ]] && ! [[ "${MODE}" != rollback && "${RUN_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+  echo "invalid --run-id (not for rollback mode)" >&2; exit 2
 fi
 
 mkdir -p "${LOG_DIR}"
@@ -107,15 +114,26 @@ if [[ "${MODE}" == rollback ]]; then
   echo "[run-ml] OK mode=rollback champion_before=${BEFORE} champion_after=$(champion) log=${LOG}"
   exit 0
 fi
+champion_report() { # [champion_after]; atomic, so a reader never sees half a report
+  local tmp fields="\"before\":\"${BEFORE}\""
+  [[ -n "${CHAMPION_REPORT}" ]] || return 0
+  [[ -z "${RUN_ID}" ]] || fields="\"run\":\"${RUN_ID}\",${fields}"
+  [[ $# == 0 ]] || fields+=",\"after\":\"$1\""
+  tmp="$(mktemp "${CHAMPION_REPORT}.tmp.XXXXXX")"
+  printf '{%s}\n' "${fields}" > "${tmp}"
+  mv -f "${tmp}" "${CHAMPION_REPORT}"
+}
+WORKER=(--mode "${MODE}")
+[[ -z "${RUN_ID}" ]] || WORKER+=(--run-id "${RUN_ID}")
 START="$(date +%s)"
 BEFORE="$(champion)"
+champion_report
 set +e
-"${COMPOSE[@]}" --profile batch run "${RUN_FLAGS[@]}" ml-worker --mode "${MODE}" >>"${LOG}" 2>&1
+"${COMPOSE[@]}" --profile batch run "${RUN_FLAGS[@]}" ml-worker "${WORKER[@]}" >>"${LOG}" 2>&1
 RC=$?
 set -e
 ELAPSED=$(( $(date +%s) - START ))
-[[ -z "${CHAMPION_REPORT}" ]] ||
-  printf '{"before":"%s","after":"%s"}\n' "${BEFORE}" "$(champion)" > "${CHAMPION_REPORT}"
+champion_report "$(champion)"
 [[ "${RC}" -eq 0 ]] || { tail -n 15 "${LOG}" >&2; fail "ml-worker exit code ${RC} after ${ELAPSED}s"; }
 
 PRED="$(docker exec lg-postgres sh -c 'psql -U "${POSTGRES_USER:-lgadmin}" -d "${POSTGRES_DB:-learnguard}" -tAc "select count(*) from ml_predictions"' 2>/dev/null | tr -d '[:space:]' || true)"

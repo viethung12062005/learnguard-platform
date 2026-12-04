@@ -74,7 +74,11 @@ git log --format='%H %ad %s' --date=short origin/main -- deploy/releases/prod.ya
 gh workflow run cd-oci-prod.yml --ref main -f manifest_commit=<40-hex commit> -f dry_run=true --repo "$GH_REPO"
 ```
 
-Expected: the log says `Verified against release run <id>`. The check requires that run to be a successful `release-oci.yml` run on main with successful build/scan and production deploy jobs, and every manifest digest to equal the image tagged with that run's commit and built from its `sources.yaml`. A hand-written manifest, or a deleted or overwritten tag, is refused; if GitHub no longer has the run record, that release cannot be redeployed this way. A `stale manifest label` warning marks a release recorded before the recorder fix: its `api`/`ml_batch` source labels may be wrong and the warning shows what was built. Releases made before the release workflow ran platform tests have only build, scan and deploy smoke evidence. Rerun without `dry_run` and approve the `production` environment to deploy.
+Expected: the log says `Verified against release run <id>`. The run is the `release-oci.yml` run on main named in the manifest commit message. One of its attempts must have a successful production deploy job whose log lists exactly the manifest's three digests, with successful build/scan and in-run platform-test jobs. Registry tags are not consulted. A hand-written manifest is refused. So is a release whose run record or job log GitHub no longer retains (see the repository's Actions log retention): release a new build instead.
+
+A release recorded before the recorder fix has no in-run platform tests; it needs a successful `ci-platform.yml` push run on main for the same commit. That legacy CI pinned its own upstream commits, so it may not have tested the backend that was built. A `stale manifest label` warning on such a release means its `api`/`ml_batch` source labels are wrong; the warning shows what was built.
+
+Rerun without `dry_run` and approve the `production` environment to deploy.
 
 ### Weekly ML timer service
 

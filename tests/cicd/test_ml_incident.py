@@ -41,15 +41,38 @@ if [[ "$*" == *"--mode rollback"* ]]; then
   printf '{"current_release":{"release_id":"%s"}}' "$target" > "$STUB_POINTER"
   exit 0
 fi
+# ML lock busy or a failed pre-check: run-ml.sh exits before the worker and writes no report.
+[[ -z "${STUB_ML_BUSY:-}" ]] || exit 75
 champion() { sed 's/.*"release_id": *"\\([^"]*\\)".*/\\1/' "$STUB_POINTER"; }
+report="" id=""
+while [[ $# -gt 0 ]]; do
+  [[ "$1" != --champion-report ]] || report="$2"
+  [[ "$1" != --run-id ]] || id="$2"
+  shift
+done
+id="${id:-new-run}"
 before="$(champion)"
-[[ -z "${STUB_NEW_CHAMPION:-}" ]] ||
-  printf '{"current_release":{"release_id":"%s"}}' "$STUB_NEW_CHAMPION" > "$STUB_POINTER"
-report=""
-while [[ $# -gt 0 ]]; do [[ "$1" != --champion-report ]] || report="$2"; shift; done
+new="${STUB_NEW_CHAMPION:-}"
+[[ "$new" != own ]] || new="release-$id"
+[[ -z "$report" ]] || printf '{"run":"%s","before":"%s"}' "$id" "$before" > "$report"
+[[ -z "$new" ]] || printf '{"current_release":{"release_id":"%s"}}' "$new" > "$STUB_POINTER"
 [[ -z "$report" || -n "${STUB_NO_REPORT:-}" ]] ||
-  printf '{"before":"%s","after":"%s"}' "$before" "$(champion)" > "$report"
-printf '{"run_id":"new-run","outcome":"%s"}' "${STUB_OUTCOME:-retrained}" > "$STUB_LAST_RUN"
+  printf '{"run":"%s","before":"%s","after":"%s"}' "$id" "$before" "${STUB_AFTER:-$(champion)}" > "$report"
+artifacts="$(dirname "$(dirname "$STUB_LAST_RUN")")"
+outcome="${STUB_OUTCOME:-retrained}"
+if [[ "$outcome" == retrained || "$outcome" == rejected ]]; then
+  mkdir -p "$artifacts/evaluations/$id"
+  for gate in data ml behavioral; do echo '{"status":"pass"}' > "$artifacts/evaluations/$id/eval_$gate.json"; done
+fi
+publish() {
+  printf '{"run_id":"%s","outcome":"%s"}\n' "$1" "$2" > "$STUB_LAST_RUN"
+  cat "$STUB_LAST_RUN" >> "$(dirname "$STUB_LAST_RUN")/history.jsonl"
+}
+publish "$id" "$outcome"
+# The weekly timer publishes its own run as soon as the ML lock is free.
+[[ -z "${STUB_TIMER_RUN:-}" ]] || publish weekly-run detect_only
+# Interrupt the incident script before it can update its checkpoint.
+[[ -z "${STUB_KILL_CALLER:-}" ]] || kill -KILL "$PPID"
 exit "${STUB_ML_RC:-0}"
 """
 
@@ -372,9 +395,12 @@ class VmActionTest(Base):
         self.drift(False)
         self.ok_json("remediate", "data_drift", "prod", "r1", STUB_OUTCOME="detect_only")
         state = self.data / "incidents" / "state" / "data_drift-prod-r1.json"
-        self.assertEqual(json.loads(state.read_text()),
-                         {"action": "monitor", "champion_before": "release-old", "champion_produced": "release-new",
-                          "retrained": True, "unattributed": False})
+        checkpoint = json.loads(state.read_text())
+        self.assertRegex(checkpoint["pipeline_run"], r"^incident-")
+        self.assertEqual(checkpoint, {"action": "monitor", "champion_before": "release-old",
+                                      "champion_produced": "release-new", "retrained": True, "unattributed": False,
+                                      "pipeline_run": checkpoint["pipeline_run"],
+                                      "produced_run": checkpoint["pipeline_run"], "pending_run": ""})
         result = self.run_script("verify", "data_drift", "prod", "r1", STUB_HEALTH="DEGRADED")
         self.assertTrue(json.loads(result.stdout)["rollback_needed"], result.stdout)
         rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
@@ -410,12 +436,96 @@ class VmActionTest(Base):
         self.assertEqual(json.loads(result.stdout)["result"], "unattributed")
         self.assertNotIn("--mode rollback", self.calls())
 
+    def remediate(self, **env: str) -> subprocess.CompletedProcess[str]:
+        return self.run_script("remediate", "data_drift", "prod", "r1", "--approved", **env)
+
+    def verify(self, **env: str) -> dict:
+        return json.loads(self.run_script("verify", "data_drift", "prod", "r1", **env).stdout)
+
+    def rollback_restores(self, target: str) -> None:
+        rolled = self.ok_json("rollback", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual((rolled["result"], rolled["champion"]), ("rolled_back", target))
+
+    def test_verify_ignores_pipeline_runs_published_after_remediation(self) -> None:
+        self.drift(True)
+        self.assertEqual(self.remediate(STUB_NEW_CHAMPION="release-new").returncode, 0)
+        self.write(self.last_run, {"run_id": "weekly-run", "outcome": "detect_only"})
+        result = self.verify()
+        self.assertEqual((result["ok"], result["rollback_needed"]), (True, False), result)
+
+    def test_remediation_reports_its_own_run_when_another_run_follows(self) -> None:
+        self.drift(True)
+        result = self.ok_json("remediate", "data_drift", "prod", "r1", "--approved",
+                              STUB_ML_RC="1", STUB_OUTCOME="rejected", STUB_TIMER_RUN="1")
+        self.assertEqual((result["result"], result["outcome"]), ("rejected", "rejected"))
+        self.assertEqual(result["gates"], {"data": "pass", "ml": "pass", "behavioral": "pass"})
+
+    def test_retry_without_promotion_checks_the_gates_of_the_producing_run(self) -> None:
+        self.drift(True)
+        self.assertEqual(self.remediate(STUB_NEW_CHAMPION="release-new").returncode, 0)
+        self.assertEqual(self.remediate(STUB_OUTCOME="skipped").returncode, 0)
+        result = self.verify()
+        self.assertEqual((result["ok"], result["rollback_needed"]), (True, False), result)
+
+    def test_retry_merges_the_report_left_by_an_interrupted_attempt(self) -> None:
+        self.drift(True)
+        self.assertEqual(self.remediate(STUB_NEW_CHAMPION="release-new", STUB_KILL_CALLER="1").returncode, -9)
+        retried = self.remediate(STUB_OUTCOME="skipped")
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        self.rollback_restores("release-old")
+
+    def test_retry_promotion_after_an_interrupted_attempt_keeps_the_first_champion(self) -> None:
+        self.drift(True)
+        self.remediate(STUB_NEW_CHAMPION="release-b", STUB_KILL_CALLER="1")
+        self.assertEqual(self.remediate(STUB_NEW_CHAMPION="release-c").returncode, 0)
+        self.rollback_restores("release-old")
+
+    def test_verify_and_rollback_read_a_leftover_report_without_a_retry(self) -> None:
+        self.drift(True)
+        self.remediate(STUB_NEW_CHAMPION="release-new", STUB_KILL_CALLER="1")
+        result = self.verify(STUB_HEALTH="DEGRADED")
+        self.assertTrue(result["rollback_needed"], result)
+        self.assertTrue(self.verify()["ok"])
+        self.rollback_restores("release-old")
+
+    def test_run_interrupted_before_the_final_report_is_attributed_by_its_release_id(self) -> None:
+        for retry in (False, True):
+            with self.subTest(retry=retry):
+                self.write(self.pointer, {"current_release": {"release_id": "release-old"}})
+                (self.data / "incidents" / "state" / "data_drift-prod-r1.json").unlink(missing_ok=True)
+                self.drift(True)
+                self.remediate(STUB_NEW_CHAMPION="own", STUB_NO_REPORT="1", STUB_KILL_CALLER="1")
+                if retry:
+                    self.assertEqual(self.remediate(STUB_OUTCOME="skipped").returncode, 0)
+                self.rollback_restores("release-old")
+
+    def test_attempt_that_never_started_a_run_claims_no_champion(self) -> None:
+        self.drift(True)
+        self.assertEqual(self.remediate(STUB_ML_BUSY="1").returncode, 1)
+        self.write(self.pointer, {"current_release": {"release_id": "release-other"}})
+        self.assertFalse(self.verify()["rollback_needed"])
+        # After a promotion, a retry that never started keeps judging the run that did.
+        self.assertEqual(self.remediate(STUB_NEW_CHAMPION="release-new").returncode, 0)
+        self.assertEqual(self.remediate(STUB_ML_BUSY="1").returncode, 1)
+        self.assertTrue(self.verify()["ok"])
+        self.rollback_restores("release-other")
+
+    def test_unreadable_champion_after_a_run_stays_unattributed(self) -> None:
+        self.drift(True)
+        self.remediate(STUB_NEW_CHAMPION="release-new", STUB_AFTER="?")
+        result = self.run_script("rollback", "data_drift", "prod", "r1", "--approved")
+        self.assertEqual(json.loads(result.stdout)["result"], "unattributed", result.stderr)
+        self.assertNotIn("--mode rollback", self.calls())
+
     def test_run_ml_checks_the_expected_champion_and_reports_promotions(self) -> None:
         run_ml = SCRIPT.parent / "run-ml.sh"
         executable(self.tmp / "bin" / "docker", """#!/usr/bin/env bash
 printf 'docker %s\\n' "$*" >> "$STUB_LOG"
 [[ "$1" != inspect ]] || echo running/healthy
-[[ "$*" != *"--mode force-retrain"* ]] || printf '{"current_release":{"release_id":"release-new"}}' > "$STUB_POINTER"
+if [[ "$*" == *"--mode force-retrain"* ]]; then
+  [[ ! -f "$STUB_REPORT" ]] || cp "$STUB_REPORT" "$STUB_REPORT.during"
+  printf '{"current_release":{"release_id":"release-new"}}' > "$STUB_POINTER"
+fi
 """)
         oulad = self.data / "oulad"
         oulad.mkdir(parents=True)
@@ -435,9 +545,18 @@ printf 'docker %s\\n' "$*" >> "$STUB_LOG"
         accepted = run("--mode", "rollback", "--approved", "--target-release-id", "release-a",
                        "--expected-champion", "release-old")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.write(self.pointer, {"current_release": {"release_id": "release-old"}})
         report = self.tmp / "report.json"
-        run("--mode", "force-retrain", "--champion-report", str(report))
-        self.assertEqual(json.loads(report.read_text()), {"before": "release-old", "after": "release-new"})
+        self.env["STUB_REPORT"] = str(report)
+        run("--mode", "force-retrain", "--run-id", "incident-1", "--champion-report", str(report))
+        self.assertIn("ml-worker --mode force-retrain --run-id incident-1", self.calls())
+        # Published before the worker starts, so an interrupted run stays attributable.
+        self.assertEqual(json.loads(Path(f"{report}.during").read_text()),
+                         {"run": "incident-1", "before": "release-old"})
+        self.assertEqual(json.loads(report.read_text()),
+                         {"run": "incident-1", "before": "release-old", "after": "release-new"})
+        self.assertEqual(list(self.tmp.glob("report.json.tmp.*")), [])
+        self.assertEqual(run("--mode", "auto", "--run-id", "x;id").returncode, 2)
 
     def test_invalid_checkpoint_fails_closed(self) -> None:
         self.drift(True)

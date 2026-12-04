@@ -70,6 +70,8 @@ Conclusions: `success`, `monitored`, `rejected` (challenger refused by the gates
 
 Verify checks that remediation was recorded, the champion pointer is readable and `demo.sh health` is `HEALTHY`, plus checks specific to the kind. Rollback runs only when verification fails after a retrain changed the champion: `ml-worker --mode rollback --target-release-id <previous>`, with a second `production` approval. A retry of the same incident records its own action but keeps the champion from before the first attempt as the rollback target, even when only an earlier attempt retrained; if a retry promotes over a champion that came from elsewhere, that champion becomes the target. Rollback happens only while the champion promoted by this incident is still active, and `run-ml.sh --expected-champion` re-checks this under the ML lock. Otherwise it changes nothing and fails with `superseded` (a newer champion is active) or `unattributed` (a retrain ended without reporting what it promoted).
 
+Each retrain gets its own pipeline run ID (`incident-<time>-<pid>`), saved in the checkpoint (`${LG_DATA_ROOT}/incidents/state/`) before the run starts. Verify reads the outcome of the latest such run from `pipeline-runs/history.jsonl`, and the gates of the run that promoted the active champion, so later detect-only runs do not affect it. If an attempt is interrupted, the next remediate, verify or rollback reads the leftover `<checkpoint>.champion` report; when the run ended before its final report, the champion is attributed only if it is `release-<run ID>`. Do not delete these files by hand.
+
 `demo.sh llm-fail off` keeps the override file until `lg-api` is recreated, healthy and free of the fault settings; if it fails, run it again.
 
 Manual check on the VM, as `lgops`:

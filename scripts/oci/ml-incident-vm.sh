@@ -232,10 +232,18 @@ drift_report() { # scope run_id
   if [[ -n "${file}" ]]; then json_or_empty "${file}"; else echo '{}'; fi
 }
 
-gates() { # scope
-  local root id gate status out='{}'
+# The history record of exactly this pipeline run; last_run.json may already belong to a later one.
+pipeline_record() { # scope run_id
+  local file
+  file="$(artifacts_dir "$1")/pipeline-runs/history.jsonl"
+  if [[ -n "$2" && -f "${file}" ]]; then
+    jq -Rnc --arg id "$2" '[inputs | fromjson? | select(.run_id? == $id)] | last // {}' "${file}"
+  else echo '{}'; fi
+}
+
+run_gates() { # scope run_id
+  local root id="$2" gate status out='{}'
   root="$(artifacts_dir "$1")"
-  id="$(jq -r '.run_id // ""' <<<"$(last_run "$1")")"
   if valid_run_id "${id}"; then
     for gate in data ml behavioral; do
       status="$(jq -r '.status // empty' "${root}/evaluations/${id}/eval_${gate}.json" 2>/dev/null || true)"
@@ -244,6 +252,8 @@ gates() { # scope
   fi
   printf '%s' "${out}"
 }
+
+gates() { run_gates "$1" "$(jq -r '.run_id // ""' <<<"$(last_run "$1")")"; } # scope: of the latest run
 
 # plan_for kind scope labels_available drift_decision llm_override
 plan_for() {
@@ -354,8 +364,33 @@ write_state() { # file json
   fi
 }
 
+# The incident checkpoint, merged with the champion report of an attempt that has not been settled into it
+# (interrupted, or still unreported). Pure: remediate persists the result, verify and rollback only read it.
+# The report counts only for the pending run, so merging it twice changes nothing. Without a final "after",
+# the promotion is proven only while the champion is the release named after that run.
+settled_checkpoint() { # state_file scope
+  local checkpoint report=null
+  checkpoint="$(jq -ce 'select((.action | type) == "string" and (.champion_before | type) == "string")' "$1")" ||
+    die "invalid incident checkpoint" 1
+  [[ ! -s "$1.champion" ]] || report="$(jq -c . "$1.champion" 2>/dev/null)" || report=null
+  jq -c --argjson r "${report}" --arg now "$(champion "$2")" '
+    (.pending_run // "") as $id
+    | if $id == "" or $r == null or $r.run != $id then .
+      else ($r.after // (if $now == "release-\($id)" then $now else null end)) as $after
+        | if $after == null then .
+          elif $after == "?" then .pending_run = "" | .unattributed = true
+          elif $after == $r.before then .pending_run = ""
+          elif ($after | IN("", "n/a")) then .pending_run = "" | .unattributed = true
+          # A promotion on top of someone else champion moves champion_before to that champion.
+          else (if (.champion_produced // "") == "" then .champion_before else .champion_produced end) as $mine
+            | (if $r.before == $mine then . else .champion_before = $r.before end)
+            | .champion_produced = $after | .produced_run = $id | .unattributed = false | .pending_run = ""
+          end
+      end' <<<"${checkpoint}"
+}
+
 remediate() { # kind scope run_id [--approved]
-  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" before attempt_before after prev_run run result=ok rc=0 state checkpoint report
+  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" before attempt_before after pipeline="" run run_gate result=ok rc=0 state checkpoint idle report
   current_plan "${kind}" "${scope}" "${run_id}"
   if [[ "${approved}" != --approved ]] && needs_approval "${PLAN}" "${scope}"; then
     die "plan '${PLAN}' changes production and needs the approved job" 3
@@ -365,26 +400,33 @@ remediate() { # kind scope run_id [--approved]
   open_log remediate
   state="$(state_file "${kind}" "${scope}" "${run_id}")"
   attempt_before="$(champion "${scope}")"
-  prev_run="$(jq -r '.run_id // ""' <<<"$(last_run "${scope}")")"
   # The deployment lock serializes checkpoint creation and retries. A retry keeps the first
   # champion_before and records its own action; "retrained" stays set once any attempt retrained.
-  # champion_produced is the last champion this incident promoted; only that one may be rolled back.
-  # "unattributed" stays true if a retrain ends without telling which champion it promoted.
+  # champion_produced is the last champion this incident promoted (by run produced_run); only that one
+  # may be rolled back. pipeline_run is the latest retrain run of this incident, the one verify judges.
+  # pending_run is set until that run reports what it promoted; "unattributed" stays true if a later
+  # attempt starts without that answer.
   # Publish complete JSON before remediation starts so interruption cannot lose any of it.
   checkpoint="$(jq -cn --arg before "${attempt_before}" '{action: "none", champion_before: $before, unattributed: false}')"
-  if [[ -e "${state}" ]]; then
-    checkpoint="$(jq -ce 'select((.action | type) == "string" and (.champion_before | type) == "string")' "${state}")" ||
-      die "invalid incident checkpoint" 1
-  fi
-  checkpoint="$(jq -c --arg action "${PLAN}" '
+  # A leftover report is merged into the checkpoint before anything removes it.
+  [[ ! -e "${state}" ]] || checkpoint="$(settled_checkpoint "${state}" "${scope}")"
+  idle="$(jq -c --arg action "${PLAN}" '
     { action: $action, champion_before, champion_produced: (.champion_produced // ""),
       retrained: (.retrained == true or .action == "retrain" or $action == "retrain"),
-      unattributed: (if has("unattributed") then .unattributed else .action == "retrain" end) }' <<<"${checkpoint}")"
-  write_state "${state}" "$(jq -c --arg action "${PLAN}" '.unattributed = (.unattributed or $action == "retrain")' <<<"${checkpoint}")"
+      unattributed: ((if has("unattributed") then .unattributed else .action == "retrain" end)
+        or (.pending_run // "") != ""),
+      pipeline_run: (.pipeline_run // ""), produced_run: (.produced_run // ""), pending_run: "" }' <<<"${checkpoint}")"
+  checkpoint="${idle}"
+  # The run ID is chosen here and saved first, so an interrupted attempt can still be traced to its run.
+  if [[ "${PLAN}" == retrain ]]; then
+    pipeline="incident-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+    checkpoint="$(jq -c --arg id "${pipeline}" '.pipeline_run = $id | .pending_run = $id' <<<"${idle}")"
+  fi
+  write_state "${state}" "${checkpoint}"
   report="${state}.champion"
   rm -f "${report}"
   case "${PLAN}" in
-    retrain) bash "${LG_RUN_ML_SH}" --mode auto --champion-report "${report}" >>"${LOG}" 2>&1 || rc=$? ;;
+    retrain) bash "${LG_RUN_ML_SH}" --mode auto --run-id "${pipeline}" --champion-report "${report}" >>"${LOG}" 2>&1 || rc=$? ;;
     # Unattended on prod: --no-deps so diagnosis never starts or recreates a service.
     monitor) bash "${LG_RUN_ML_SH}" --mode detect-only --no-deps >>"${LOG}" 2>&1 || rc=$? ;;
     restore_llm) bash "${LG_DEMO_SH}" llm-fail off >>"${LOG}" 2>&1 || rc=$? ;;
@@ -392,37 +434,48 @@ remediate() { # kind scope run_id [--approved]
     demo_up) bash "${LG_DEMO_SH}" up >>"${LOG}" 2>&1 || rc=$? ;;
     hold) result=noop ;;
   esac
-  if [[ "${PLAN}" == retrain && -s "${report}" ]]; then
-    # A promotion on top of someone else's champion moves champion_before to that champion.
-    checkpoint="$(jq -c --slurpfile r "${report}" '$r[0] as $run
-      | if $run.after == $run.before or ($run.after | IN("", "?", "n/a")) then .
-        else (if .champion_produced == "" then .champion_before else .champion_produced end) as $mine
-          | (if $run.before == $mine then . else .champion_before = $run.before end)
-          | .champion_produced = $run.after | .unattributed = false
-        end' <<<"${checkpoint}")"
+  if [[ "${PLAN}" == retrain ]]; then
+    # run-ml.sh publishes the report before it starts the worker: no report means no pipeline run.
+    if [[ -e "${report}" ]]; then checkpoint="$(settled_checkpoint "${state}" "${scope}")"
+    else checkpoint="${idle}"; fi
     write_state "${state}" "${checkpoint}"
-    rm -f "${report}"
+    # An unsettled report stays for verify, rollback and the next attempt.
+    [[ "$(jq -r '.pending_run' <<<"${checkpoint}")" != "" ]] || rm -f "${report}"
   fi
   before="$(jq -r '.champion_before' <<<"${checkpoint}")"
   after="$(champion "${scope}")"
-  run="$(last_run "${scope}")"
+  if [[ "${PLAN}" == retrain ]]; then
+    run="$(pipeline_record "${scope}" "${pipeline}")"
+    run_gate="$(run_gates "${scope}" "${pipeline}")"
+  else
+    run="$(last_run "${scope}")"
+    run_gate="$(gates "${scope}")"
+  fi
   if (( rc != 0 )); then
     result=failed
-    # A rejected challenger exits 1 by design: a new run was recorded and the champion is untouched.
+    # A rejected challenger exits 1 by design: its run was recorded and the champion is untouched.
     if [[ "${PLAN}" == retrain && "${attempt_before}" == "${after}" ]] &&
-      jq -e --arg prev "${prev_run}" '.run_id != $prev and .outcome == "rejected"' >/dev/null <<<"${run}"; then
+      jq -e '.outcome == "rejected"' >/dev/null <<<"${run}"; then
       result=rejected
     fi
   fi
   local error=""
   [[ "${result}" != failed ]] || error="$(sed -n 's/^.*FAILED[ :]*//p' "${LOG}" | tail -n 1)"
   jq -cn --arg action "${PLAN}" --arg result "${result}" --argjson rc "${rc}" --arg before "${before}" \
-    --arg after "${after}" --argjson run "${run}" --argjson gates "$(gates "${scope}")" --arg log "${LOG##*/}" \
+    --arg after "${after}" --argjson run "${run}" --argjson gates "${run_gate}" --arg log "${LOG##*/}" \
     --arg error "${error:0:160}" '
     { action: $action, result: $result, exit_code: $rc, champion_before: $before, champion_after: $after,
       last_run: (($run.run_id // "none") | .[0:64]), outcome: ($run.outcome // "none"), gates: $gates, log: $log }
     + (if $error == "" then {} else {error: $error} end)'
   [[ "${result}" != failed ]] || return 1
+}
+
+read_checkpoint() { # json -> sets ACTION RETRAINED BEFORE PRODUCED UNATTRIBUTED
+  ACTION="$(jq -r '.action // "none"' <<<"$1")"
+  RETRAINED="$(jq -r '.retrained == true or .action == "retrain"' <<<"$1")"
+  BEFORE="$(jq -r '.champion_before // ""' <<<"$1")"
+  PRODUCED="$(jq -r '.champion_produced // ""' <<<"$1")"
+  UNATTRIBUTED="$(jq -r '.unattributed != false or (.pending_run // "") != ""' <<<"$1")"
 }
 
 CHECKS='[]'
@@ -433,16 +486,18 @@ add_check() { # name ok detail
 }
 
 verify() { # kind scope [run_id]
-  local kind="$1" scope="$2" state action="none" retrained=false before="" produced="" unattributed=false now out outcome changed=false rollback=false
+  local kind="$1" scope="$2" state checkpoint action="none" retrained=false before="" produced="" unattributed=false
+  local pipeline="" produced_run="" gate_run="" now out outcome changed=false rollback=false
   open_log verify
   if [[ -n "${3:-}" ]]; then state="$(state_file "${kind}" "${scope}" "$3")"
   else state="$(newest "${DATA_ROOT}/incidents/state/${kind}-${scope}-"*.json)"; fi
   if [[ -r "${state}" ]]; then
-    action="$(jq -r '.action // "none"' "${state}")"
-    before="$(jq -r '.champion_before // ""' "${state}")"
-    retrained="$(jq -r '.retrained == true or .action == "retrain"' "${state}")"
-    produced="$(jq -r '.champion_produced // ""' "${state}")"
-    unattributed="$(jq -r '.unattributed != false' "${state}")"
+    checkpoint="$(settled_checkpoint "${state}" "${scope}")"
+    read_checkpoint "${checkpoint}"
+    action="${ACTION}" retrained="${RETRAINED}" before="${BEFORE}" produced="${PRODUCED}"
+    unattributed="${UNATTRIBUTED}"
+    pipeline="$(jq -r '.pipeline_run // ""' <<<"${checkpoint}")"
+    produced_run="$(jq -r '.produced_run // ""' <<<"${checkpoint}")"
   fi
   add_check remediation_recorded "$([[ "${action}" != none ]] && echo true || echo false)" "action=${action}"
   now="$(champion "${scope}")"
@@ -463,13 +518,15 @@ verify() { # kind scope [run_id]
   if [[ "${retrained}" == true && "${now}" != "${before}" ]] &&
     [[ "${now}" == "${produced}" || "${unattributed}" == true ]]; then changed=true; fi
   if [[ "${action}" == retrain ]]; then
-    outcome="$(jq -r '.outcome // "none"' <<<"$(last_run "${scope}")")"
+    outcome="$(jq -r '.outcome // "none"' <<<"$(pipeline_record "${scope}" "${pipeline}")")"
     case "${outcome}" in
       retrained|rejected|skipped) add_check pipeline_outcome true "${outcome}" ;;
       *) add_check pipeline_outcome false "${outcome}" ;;
     esac
     if [[ "${changed}" == true ]]; then
-      if jq -e 'length == 3 and all(.[]; . != "fail")' >/dev/null <<<"$(gates "${scope}")"; then
+      # The gates that count are those of the run that promoted the active champion, even after a retry.
+      [[ "${now}" != "${produced}" ]] || gate_run="${produced_run}"
+      if jq -e 'length == 3 and all(.[]; . != "fail")' >/dev/null <<<"$(run_gates "${scope}" "${gate_run}")"; then
         add_check promotion_gates true "3 gates without fail"
       else
         add_check promotion_gates false "missing or failed gate for promoted champion"
@@ -488,26 +545,20 @@ ml_rollback() { # target_release_id expected_champion
   bash "${LG_RUN_ML_SH}" --mode rollback --approved --target-release-id "$1" --expected-champion "$2"
 }
 
-read_rollback_state() { # file -> sets ACTION RETRAINED BEFORE PRODUCED UNATTRIBUTED
-  ACTION="$(jq -r '.action // "none"' "$1")"
-  RETRAINED="$(jq -r '.retrained == true or .action == "retrain"' "$1")"
-  BEFORE="$(jq -r '.champion_before // ""' "$1")"
-  PRODUCED="$(jq -r '.champion_produced // ""' "$1")"
-  UNATTRIBUTED="$(jq -r '.unattributed != false' "$1")"
-}
-
 rollback() { # kind scope run_id [--approved]
-  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" state now result=noop rc=0
+  local kind="$1" scope="$2" run_id="$3" approved="${4:-}" state checkpoint now result=noop rc=0
   state="$(state_file "${kind}" "${scope}" "${run_id}")"
   [[ -r "${state}" ]] || die "no remediation state for this incident; nothing is rolled back" 1
-  read_rollback_state "${state}"
+  checkpoint="$(settled_checkpoint "${state}" "${scope}")"
+  read_checkpoint "${checkpoint}"
   now="$(champion "${scope}")"
   open_log rollback
   if [[ "${RETRAINED}" == true && "${now}" != "${BEFORE}" ]]; then
     [[ "${scope}" == prod ]] || die "model rollback is only defined for scope=prod" 1
     [[ "${approved}" == --approved ]] || die "model rollback changes production and needs the approved job" 3
     take_deploy_lock
-    read_rollback_state "${state}"
+    checkpoint="$(settled_checkpoint "${state}" "${scope}")"
+    read_checkpoint "${checkpoint}"
     now="$(champion "${scope}")"
     if [[ "${now}" != "${BEFORE}" && -n "${PRODUCED}" && "${now}" == "${PRODUCED}" ]]; then
       [[ "${BEFORE}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || die "invalid previous release id" 1
