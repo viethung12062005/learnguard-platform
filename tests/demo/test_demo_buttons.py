@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import threading
 import time
 import unittest
 
@@ -87,8 +88,7 @@ class _Base(unittest.TestCase):
             deadline = time.time() + 20
             while not ready():
                 self.assertLess(time.time(), deadline, "fault never became active")
-                time.sleep(0.1)
-            time.sleep(0.5)
+                threading.Event().wait(0.1)
             os.killpg(proc.pid, signal.SIGTERM)
             out, _ = proc.communicate(timeout=30)
         finally:
