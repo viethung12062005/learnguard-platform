@@ -1,5 +1,7 @@
 # Runbook Triển khai Production trên DigitalOcean Droplet VM
 
+This runbook describes the legacy DigitalOcean timer. For the detection-only OCI production timer, see the [ML incident runbook](ml-incident.md#update-the-weekly-drift-timer-on-an-existing-oci-vm).
+
 > **Phiên bản:** 3.1 (Production Launch Hardened — 2026-11-23)
 > **Tham chiếu:** [ADR-0008](../docs/adr/0008-cloud-migration-digitalocean-vm.md), [ADR-0009](../docs/adr/0009-cicd-pipeline-digitalocean-ghcr.md), [Kiến trúc Đích DigitalOcean v3](../docs/architecture/digitalocean-target-architecture.md).
 
@@ -93,6 +95,8 @@ Sau khi chạy xong:
    chmod 600 ~/.ssh/authorized_keys
    ```
 3. Sao chép nội dung private key `~/.ssh/id_learnguard_ci` vào GitHub Environment Secret `DO_SSH_KEY`, sau đó xóa bản private key tạm nếu không lưu trên VM (`rm -f ~/.ssh/id_learnguard_ci`).
+
+`deploy-do.sh` stops before the backup or any container change when `JWT_SECRET` is shorter than 32 characters or `AUTH_REQUIRED` is not `true`; the production API refuses to start with either. To fix a short secret, leave the line as `JWT_SECRET=` in `.env` and rerun `./scripts/do/init-prod-secrets.sh --env-file /opt/learnguard/deploy/digitalocean/.env`, which generates a random value without printing it and preserves the other secrets. Then rerun the deployment; all users must sign in again.
 
 ### 3.2. Cấu hình GitHub Environment Secrets (`production`)
 

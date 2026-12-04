@@ -21,9 +21,14 @@ ENV PATH="/opt/venv/bin:${PATH}"
 COPY requirements.txt pyproject.toml ./
 COPY src ./src
 
+# The aarch64 XGBoost wheel (production VM) depends on nvidia-nccl-cu12, a large CUDA library used only
+# for multi-GPU training; XGBoost runs on CPU without it, so it is removed. x86_64 uses xgboost-cpu, which
+# does not depend on it (the uninstall is then a no-op).
 RUN pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel>=0.46.2" && \
     pip install --no-cache-dir -r requirements.txt "mlflow-skinny==3.10.1" && \
-    pip install --no-cache-dir --no-deps .
+    pip install --no-cache-dir --no-deps . && \
+    pip uninstall -y nvidia-nccl-cu12 && \
+    python -c "import xgboost"
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal non-root runtime image

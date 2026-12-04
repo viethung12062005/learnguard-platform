@@ -2,7 +2,7 @@
 # Nothing personal lives in git: the compose entrypoint renders this file at container start from
 # SMTP_USERNAME / SMTP_PASSWORD / ALERT_EMAIL_TO (stored in the VM .env, set with scripts/oci/set-secret.sh).
 # While those are unset the stack still works: alerts stay visible in the Alertmanager API and in Grafana,
-# routed to the `null` receiver. Lines prefixed with "# LG_EMAIL " are activated by the entrypoint.
+# routed to the `null` receiver (incident alerts always also reach alert-relay). Lines prefixed with "# LG_EMAIL " are activated by the entrypoint.
 # SMTP password = a Google "App password" (2-step verification required), never the account password.
 # Alertmanager v0.29 reads it from smtp_auth_password_file (never from the config text).
 # LG_EMAIL global:
@@ -18,13 +18,26 @@ route:
   group_wait: 30s
   group_interval: 5m
   repeat_interval: 12h
-  # LG_EMAIL routes:
+  routes:
+    # Incident alerts go to alert-relay one by one; continue so email still receives them.
+    - receiver: incident-relay
+      matchers:
+        - incident_kind=~".+"
+      group_by: ['...']
+      group_wait: 10s
+      group_interval: 1m
+      repeat_interval: 1h
+      continue: true
     # LG_EMAIL - receiver: email
       # LG_EMAIL matchers:
         # LG_EMAIL - alertname=~".+"
 
 receivers:
   - name: 'null'
+  - name: incident-relay
+    webhook_configs:
+      - url: http://alert-relay:9109/alert
+        send_resolved: true
   # LG_EMAIL - name: email
     # LG_EMAIL email_configs:
       # LG_EMAIL - to: '__ALERT_EMAIL_TO__'

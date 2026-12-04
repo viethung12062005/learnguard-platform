@@ -54,6 +54,7 @@ from learnguard.evaluation.scorecard import (
     Scorecard,
     _jsonable,
 )
+from learnguard.ml.json_utils import strict_json_dumps
 from learnguard.ml.model_interface import ScoringModel, load_scoring_model
 from learnguard.ml.preprocessing import _file_hash, _prepare_split, _validate_run_id
 from learnguard.ml.scoring import (
@@ -531,8 +532,10 @@ def publish_all_evaluation_scorecards(
         for card in scorecards:
             fname = filename_map.get(card.subject, f"eval_{card.subject}.json")
             path = staging / fname
+            # The ML gate's fairness slices report NaN for groups too small to measure; publish
+            # them as null so every consumer gets standard JSON.
             path.write_text(
-                json.dumps(card.to_dict(), indent=2, ensure_ascii=False) + "\n",
+                strict_json_dumps(card.to_dict(), indent=2, ensure_ascii=False) + "\n",
                 encoding="utf-8",
             )
             files[path.name] = _file_hash(path)
@@ -551,7 +554,8 @@ def publish_all_evaluation_scorecards(
         )
         worst = max(
             (card.worst_status() for card in scorecards),
-            key=lambda s: ("pass", "warn", "fail").index(s),
+            # Same order as upstream: a card whose checks were all skipped reports "skipped".
+            key=lambda s: ("pass", "skipped", "warn", "fail").index(s),
         )
         (staging / SUCCESS_FILENAME).write_text(
             json.dumps(

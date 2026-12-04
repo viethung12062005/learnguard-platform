@@ -1,0 +1,454 @@
+# =============================================================================
+# ML incident control plane for OCI. See runbooks/ml-incident.md.
+#   triage -> diagnose -> remediate (production approval for any prod change)
+#          -> verify -> rollback (only if verify fails after a champion change) -> record
+# Sources: repository_dispatch(ml_incident), workflow_dispatch, and a 15 minute pull fallback.
+# Event values are only passed through env and allowlisted by scripts/oci/ml-incident-vm.sh.
+# Jobs that change no production state use the unattended environment `incident-ops`.
+# llm_degraded arrives as scope=prod even for the demo fault: it is diagnosis-only unless the fault
+# override is present, and removing the override goes through the `production` approval.
+# =============================================================================
+name: ML incident control plane
+
+run-name: >-
+  ${{ github.event_name == 'schedule' && 'incident poll'
+  || (github.event_name == 'workflow_dispatch' && inputs.scenario != 'none') && format('demo replay {0}', inputs.scenario)
+  || format('incident {0} {1}/{2} fp={3}',
+  github.event.client_payload.status || 'firing',
+  github.event.client_payload.kind || inputs.kind,
+  github.event.client_payload.scope || inputs.scope,
+  github.event.client_payload.fingerprint || inputs.fingerprint || 'manual') }}
+
+on:
+  repository_dispatch:
+    types: [ml_incident]
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: Incident kind
+        type: choice
+        options: [data_drift, data_quarantine, gate_rejected, llm_degraded, uncertainty_spike, service_down]
+        default: data_drift
+      scope:
+        description: Incident scope
+        type: choice
+        options: [demo, prod]
+        default: demo
+      scenario:
+        description: "Replay a demo scenario instead of handling an incident (scope=demo only)"
+        type: choice
+        options:
+          - none
+          - baseline_no_drift
+          - gradual_covariate_drift
+          - new_semester_cohort
+          - corrupted_feed_quarantine
+          - rejected_challenger_guard
+        default: none
+      severity:
+        description: Alert severity
+        type: choice
+        options: [warning, critical, info]
+        default: warning
+      fingerprint:
+        description: Alert fingerprint (set by the poll job)
+        type: string
+        default: manual
+
+permissions:
+  contents: read
+
+concurrency:
+  group: >-
+    ml-incident-${{ (github.event_name == 'workflow_dispatch' && inputs.scenario != 'none') && 'replay'
+    || format('{0}-{1}', github.event.client_payload.kind || inputs.kind || 'poll', github.event.client_payload.scope || inputs.scope || 'all') }}
+  cancel-in-progress: false
+
+jobs:
+  poll:
+    name: Pull firing alerts (fallback)
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: incident-ops
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Check OCI credentials
+        id: oci
+        env:
+          HAS_KEY: ${{ secrets.OCI_CI_PRIVATE_KEY != '' && secrets.OCI_CI_USER_OCID != '' && secrets.OCI_TENANCY_OCID != '' }}
+        run: |
+          echo "configured=${HAS_KEY}" >> "$GITHUB_OUTPUT"
+          if [[ "$HAS_KEY" != true ]]; then
+            echo "OCI secrets are not configured for environment incident-ops; poll skipped." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        if: steps.oci.outputs.configured == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        if: steps.oci.outputs.configured == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install OCI CLI
+        if: steps.oci.outputs.configured == 'true'
+        run: python -m pip install --quiet oci-cli==3.97.1
+      - name: Query Alertmanager on the VM
+        if: steps.oci.outputs.configured == 'true'
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+        run: |
+          mkdir -p evidence
+          bash scripts/oci/ml-incident-vm.sh remote evidence/firing.json 600 firing
+      - name: Dispatch alerts that have no active or recent run
+        if: steps.oci.outputs.configured == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run list --repo "$GITHUB_REPOSITORY" --workflow ml-incident.yml --limit 200 \
+            --json displayTitle,status,createdAt > evidence/runs.json
+          bash scripts/oci/ml-incident-vm.sh dedup evidence/firing.json evidence/runs.json > evidence/new.json
+          {
+            echo "### Poll"
+            echo "Firing: $(jq length evidence/firing.json), to dispatch: $(jq length evidence/new.json)"
+            echo
+            echo "| Kind | Scope | Severity |"
+            echo "| --- | --- | --- |"
+            jq -r '.[] | "| \(.kind) | \(.scope) | \(.severity) |"' evidence/new.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS=$'\t' read -r kind scope severity fingerprint; do
+            gh workflow run ml-incident.yml --repo "$GITHUB_REPOSITORY" --ref main \
+              -f kind="$kind" -f scope="$scope" -f severity="$severity" -f fingerprint="$fingerprint" -f scenario=none
+          done < <(jq -r '.[] | [.kind, .scope, .severity, .fingerprint] | @tsv' evidence/new.json)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.oci.outputs.configured == 'true'
+        with:
+          name: incident-poll-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore
+
+  replay:
+    name: Replay demo scenario
+    if: github.event_name == 'workflow_dispatch' && inputs.scenario != 'none' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: incident-ops
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install OCI CLI
+        run: python -m pip install --quiet oci-cli==3.97.1
+      - name: Run demo.sh scenario on the VM
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          LG_REPLAY_LOG=evidence/replay.log bash scripts/oci/ml-incident-vm.sh replay \
+            "$SCENARIO" "demo-gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          {
+            echo "### Demo replay (simulated OULAD data, scope=demo)"
+            echo "Scenario: \`$SCENARIO\`, run ID: \`demo-gh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: demo-replay-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore
+
+  triage:
+    name: Triage
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'repository_dispatch' || (github.event_name == 'workflow_dispatch' && inputs.scenario == 'none'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.triage.outputs.kind }}
+      scope: ${{ steps.triage.outputs.scope }}
+      severity: ${{ steps.triage.outputs.severity }}
+      status: ${{ steps.triage.outputs.status }}
+      run_id: ${{ steps.triage.outputs.run_id }}
+      started: ${{ steps.triage.outputs.started }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Allowlist the event
+        id: triage
+        env:
+          PAYLOAD_KIND: ${{ github.event.client_payload.kind || inputs.kind }}
+          PAYLOAD_SCOPE: ${{ github.event.client_payload.scope || inputs.scope }}
+          PAYLOAD_SEVERITY: ${{ github.event.client_payload.severity || inputs.severity }}
+          PAYLOAD_ALERTNAME: ${{ github.event.client_payload.alertname }}
+          PAYLOAD_RUN_ID: ${{ github.event.client_payload.run_id }}
+          PAYLOAD_FINGERPRINT: ${{ github.event.client_payload.fingerprint || inputs.fingerprint }}
+          PAYLOAD_STATUS: ${{ github.event.client_payload.status }}
+        run: |
+          set -euo pipefail
+          bash scripts/oci/ml-incident-vm.sh triage
+          {
+            echo "### Triage"
+            echo
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            sed -n 's/^\([a-z_]*\)=\(.*\)$/| \1 | \2 |/p' "$GITHUB_OUTPUT"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  diagnose:
+    name: Diagnose
+    needs: [triage]
+    if: needs.triage.outputs.status == 'firing'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: incident-ops
+    outputs:
+      plan: ${{ steps.diagnose.outputs.plan }}
+      gated: ${{ steps.diagnose.outputs.gated }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install OCI CLI
+        run: python -m pip install --quiet oci-cli==3.97.1
+      - name: Collect evidence on the VM (read-only)
+        id: diagnose
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          KIND: ${{ needs.triage.outputs.kind }}
+          SCOPE: ${{ needs.triage.outputs.scope }}
+          RUN_ID: ${{ needs.triage.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          rc=0
+          bash scripts/oci/ml-incident-vm.sh remote evidence/diagnose.json 600 diagnose "$KIND" "$SCOPE" "$RUN_ID" || rc=$?
+          bash scripts/oci/ml-incident-vm.sh summary "Diagnosis" evidence/diagnose.json >> "$GITHUB_STEP_SUMMARY"
+          (( rc == 0 )) || exit "$rc"
+          jq -er '"plan=\(.plan)", "gated=\(.gated)"' evidence/diagnose.json >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: incident-diagnose-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore
+
+  remediate:
+    name: "Remediate (${{ needs.diagnose.outputs.plan }})"
+    needs: [triage, diagnose]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    # `production` has required reviewers: this is the approval gate for any change to prod.
+    environment: ${{ needs.diagnose.outputs.gated == 'true' && 'production' || 'incident-ops' }}
+    outputs:
+      result: ${{ steps.remediate.outputs.result }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install OCI CLI
+        run: python -m pip install --quiet oci-cli==3.97.1
+      - name: Apply the plan on the VM
+        id: remediate
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          KIND: ${{ needs.triage.outputs.kind }}
+          SCOPE: ${{ needs.triage.outputs.scope }}
+          RUN_ID: ${{ needs.triage.outputs.run_id }}
+          GATED: ${{ needs.diagnose.outputs.gated }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          args=(remediate "$KIND" "$SCOPE" "$RUN_ID")
+          [[ "$GATED" != true ]] || args+=(--approved)
+          rc=0
+          bash scripts/oci/ml-incident-vm.sh remote evidence/remediate.json 7200 "${args[@]}" || rc=$?
+          bash scripts/oci/ml-incident-vm.sh summary "Remediation" evidence/remediate.json >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"result=\(.result)"' evidence/remediate.json >> "$GITHUB_OUTPUT" 2>/dev/null || true
+          exit "$rc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: incident-remediate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore
+
+  verify:
+    name: Verify
+    needs: [triage, diagnose, remediate]
+    if: ${{ !cancelled() && needs.diagnose.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: incident-ops
+    outputs:
+      rollback_needed: ${{ steps.verify.outputs.rollback_needed }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install OCI CLI
+        run: python -m pip install --quiet oci-cli==3.97.1
+      - name: Verify on the VM
+        id: verify
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          KIND: ${{ needs.triage.outputs.kind }}
+          SCOPE: ${{ needs.triage.outputs.scope }}
+          RUN_ID: ${{ needs.triage.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          rc=0
+          bash scripts/oci/ml-incident-vm.sh remote evidence/verify.json 600 verify "$KIND" "$SCOPE" "$RUN_ID" || rc=$?
+          bash scripts/oci/ml-incident-vm.sh summary "Verification" evidence/verify.json >> "$GITHUB_STEP_SUMMARY"
+          jq -r '"rollback_needed=\(.rollback_needed)"' evidence/verify.json >> "$GITHUB_OUTPUT" 2>/dev/null || true
+          exit "$rc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: incident-verify-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore
+
+  rollback:
+    name: Roll back champion
+    needs: [triage, diagnose, verify]
+    if: ${{ !cancelled() && needs.verify.outputs.rollback_needed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: ${{ needs.triage.outputs.scope == 'prod' && 'production' || 'incident-ops' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install OCI CLI
+        run: python -m pip install --quiet oci-cli==3.97.1
+      - name: Restore the previous champion on the VM
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          KIND: ${{ needs.triage.outputs.kind }}
+          SCOPE: ${{ needs.triage.outputs.scope }}
+          RUN_ID: ${{ needs.triage.outputs.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          args=(rollback "$KIND" "$SCOPE" "$RUN_ID")
+          [[ "$SCOPE" != prod ]] || args+=(--approved)
+          rc=0
+          bash scripts/oci/ml-incident-vm.sh remote evidence/rollback.json 3600 "${args[@]}" || rc=$?
+          bash scripts/oci/ml-incident-vm.sh summary "Rollback" evidence/rollback.json >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: incident-rollback-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore
+
+  record:
+    name: Record
+    needs: [triage, diagnose, remediate, verify, rollback]
+    if: ${{ always() && needs.triage.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    environment: incident-ops
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install OCI CLI
+        run: python -m pip install --quiet oci-cli==3.97.1
+      - name: Append the incident record on the VM
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          KIND: ${{ needs.triage.outputs.kind }}
+          SCOPE: ${{ needs.triage.outputs.scope }}
+          RUN_ID: ${{ needs.triage.outputs.run_id }}
+          STATUS: ${{ needs.triage.outputs.status }}
+          STARTED: ${{ needs.triage.outputs.started }}
+          PLAN: ${{ needs.diagnose.outputs.plan }}
+          REMEDIATE_JOB: ${{ needs.remediate.result }}
+          REMEDIATION: ${{ needs.remediate.outputs.result }}
+          VERIFY: ${{ needs.verify.result }}
+          ROLLBACK: ${{ needs.rollback.result }}
+        run: |
+          set -euo pipefail
+          if [[ "$STATUS" == resolved ]]; then conclusion=resolved
+          elif [[ "$ROLLBACK" == success ]]; then conclusion=rolled_back
+          elif [[ "$ROLLBACK" == failure ]]; then conclusion=rollback_failed
+          elif [[ "$REMEDIATE_JOB" != success || "$VERIFY" != success ]]; then conclusion=failure
+          elif [[ "$REMEDIATION" == rejected ]]; then conclusion=rejected
+          elif [[ "$PLAN" == hold || "$PLAN" == monitor ]]; then conclusion=monitored
+          else conclusion=success
+          fi
+          duration=$(( $(date -u +%s) - STARTED ))
+          mkdir -p evidence
+          {
+            echo "### Decision"
+            echo
+            echo "| Incident | Plan | Remediation | Verify | Rollback | Conclusion | Duration (s) |"
+            echo "| --- | --- | --- | --- | --- | --- | --- |"
+            echo "| $KIND/$SCOPE | ${PLAN:-none} | ${REMEDIATION:-none} | ${VERIFY:-skipped} | ${ROLLBACK:-skipped} | $conclusion | $duration |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          bash scripts/oci/ml-incident-vm.sh remote evidence/record.json 600 \
+            record "$KIND" "$SCOPE" "$RUN_ID" "$GITHUB_RUN_ID" "$conclusion" "$duration"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: incident-record-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: ignore

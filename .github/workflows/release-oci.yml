@@ -1,8 +1,8 @@
 # =============================================================================
 # LearnGuard — Release pipeline for Oracle Cloud (OCI) Always Free A1 VM
 #
-#   PR   (paths below)  -> build (arm64) + Trivy scan only. Nothing is pushed or deployed.
-#   push to main        -> build -> scan -> push :<sha> -> resolve @sha256 -> deploy
+#   PR   (paths below)  -> platform tests -> build (arm64) + Trivy scan. Nothing is pushed or deployed.
+#   push to main        -> platform tests -> build -> scan -> push :<sha> -> resolve @sha256 -> deploy
 #                          (environment `production` approval) -> record prod.yaml via PR.
 #   workflow_dispatch   -> same as push; `deploy` input controls the deploy stage.
 #
@@ -111,7 +111,7 @@ jobs:
 
   build:
     name: "Build & scan (${{ matrix.component }}, arm64)"
-    needs: [sources]
+    needs: [sources, platform-tests]
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60
     permissions:
@@ -234,15 +234,20 @@ jobs:
             echo "- \`${comp}\`: \`${ref}\`" >> "${GITHUB_STEP_SUMMARY}"
           done
 
+  platform-tests:
+    name: Platform tests (gate for publication and deploy)
+    uses: ./.github/workflows/ci-platform.yml
+
   deploy:
     name: Deploy to OCI (production)
-    needs: [resolve]
+    needs: [resolve, platform-tests]
     if: >-
       github.event_name == 'push' ||
       (github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main')
     permissions:
       contents: read
       packages: read
+      actions: read   # cd-oci-prod.yml requests it for manual-rollback verification
     uses: ./.github/workflows/cd-oci-prod.yml
     with:
       api_image: ${{ needs.resolve.outputs.api_image }}
@@ -302,7 +307,7 @@ jobs:
           def set_in_block(src, block, key, value):
               # Replace `key:` inside the 2-space-indented `block:` under `components:`.
               pattern = re.compile(
-                  r"(?ms)(^  " + re.escape(block) + r":\n(?:    .*\n)*?    " + re.escape(key) + r': )"[^"\n]*"'
+                  r"(?m)(^  " + re.escape(block) + r":\n(?:    .*\n)*?    " + re.escape(key) + r': )"[^"\n]*"'
               )
               new, n = pattern.subn(lambda m: m.group(1) + '"' + value + '"', src, count=1)
               if n != 1:

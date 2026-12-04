@@ -7,7 +7,8 @@
 #
 # Phases:
 #   env  Create .env from the template ONLY if absent (secrets via init-prod-secrets.sh,
-#        never rotated on an existing DB volume). Then enforce:
+#        never rotated on an existing DB volume), generate a missing JWT_SECRET (fail if it is
+#        under 32 characters), generate missing MLOps/demo secrets. Then enforce:
 #          CORS_ORIGINS=https://<host>   SERVER_NAME=<host>
 #          LLM_FALLBACK_MODEL=  LLM_FALLBACK_API_BASE=   (Ollama fallback disabled)
 #          LLM_API_KEY: kept if already set; a REPLACE_WITH_* placeholder is blanked so the
@@ -42,7 +43,7 @@ PHASE=""; HOST=""; STAGING=false; DRY_RUN=false
 
 log() { printf '[bootstrap-app] %s - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,30p'"${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 SUDO=()
 if [[ "${EUID}" -ne 0 ]]; then SUDO=(sudo); fi
@@ -85,32 +86,76 @@ cert_state() {
   echo ok
 }
 
+# Generate or recover one secret into .mlops-credentials (0600) and .env. Never prints values.
+ensure_secret() {
+  local key="$1" kind="$2" credentials="$3" val
+  val="$(get_kv "${key}" "${ENV_FILE}")"
+  if [[ -n "${val}" ]]; then
+    return 0
+  fi
+  touch "${credentials}"
+  chmod 0600 "${credentials}"
+  val="$(get_kv "${key}" "${credentials}")"
+  if [[ -z "${val}" ]]; then
+    case "${kind}" in
+      fernet) val="$(openssl rand 32 | base64 | tr '+/' '-_' | tr -d '\n')" ;;
+      hex32)  val="$(openssl rand -hex 32)" ;;
+      hex24)  val="$(openssl rand -hex 24)" ;;
+      *)      die "Unknown secret kind: ${kind}" ;;
+    esac
+    set_kv "${key}" "${val}" "${credentials}"
+  fi
+  set_kv "${key}" "${val}" "${ENV_FILE}"
+}
+
+# The backend refuses to start with a JWT_SECRET under 32 characters. Generate a missing one on the
+# VM; never rotate or print an existing one.
+ensure_jwt_secret() {
+  local value
+  value="$(get_kv JWT_SECRET "${ENV_FILE}")"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [[ "${value}" == \"*\" || "${value}" == \'*\' ]]; then
+    value="${value:1:${#value}-2}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
+  if [[ -z "${value}" || "${value}" == *REPLACE_WITH_* ]]; then
+    value="$(openssl rand -hex 32)"
+    set_kv JWT_SECRET "${value}" "${ENV_FILE}"
+    log "Generated JWT_SECRET (stored in .env, value redacted)."
+  elif (( ${#value} < 32 )); then
+    die "JWT_SECRET is shorter than 32 characters. Replace it on the VM: openssl rand -hex 32 | ${LG_BASE}/scripts/oci/set-secret.sh JWT_SECRET"
+  fi
+}
+
 # --- phase: env --------------------------------------------------------------
+# Write stdin to a file nginx (gid 101) can read. Goes through a regular temp file: installing
+# straight from /dev/stdin over an existing file fails on some hosts.
+install_nginx_file() (
+  umask 077
+  source_file="$(mktemp)"
+  trap 'rm -f "${source_file}"' EXIT
+  cat > "${source_file}"
+  "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 "${source_file}" "$1"
+)
+
 phase_mlops_env() (
   umask 077
   local credentials="${COMPOSE_DIR}/.mlops-credentials"
   local htpasswd_file="${COMPOSE_DIR}/.htpasswd"
-  local grafana_password basic_auth basic_password password_hash
+  local allowlist_file="${COMPOSE_DIR}/.mlops-allowlist.conf"
+  local basic_auth basic_password password_hash allow_cidrs cidr
   local data_root
-  grafana_password="$(get_kv GRAFANA_ADMIN_PASSWORD "${ENV_FILE}")"
+
+  ensure_secret GRAFANA_ADMIN_PASSWORD hex24 "${credentials}"
+
   basic_auth="$(get_kv MLOPS_BASIC_AUTH "${ENV_FILE}")"
   basic_auth="${basic_auth#\'}"
   basic_auth="${basic_auth%\'}"
-
-  # Save generated credentials before updating .env so an interrupted run can recover them.
-  if [[ -z "${grafana_password}" || -z "${basic_auth}" ]]; then
+  if [[ -z "${basic_auth}" ]]; then
     touch "${credentials}"
     chmod 0600 "${credentials}"
-  fi
-  if [[ -z "${grafana_password}" ]]; then
-    grafana_password="$(get_kv GRAFANA_ADMIN_PASSWORD "${credentials}")"
-    if [[ -z "${grafana_password}" ]]; then
-      grafana_password="$(openssl rand -hex 24)"
-      set_kv GRAFANA_ADMIN_PASSWORD "${grafana_password}" "${credentials}"
-    fi
-    set_kv GRAFANA_ADMIN_PASSWORD "${grafana_password}" "${ENV_FILE}"
-  fi
-  if [[ -z "${basic_auth}" ]]; then
     basic_password="$(get_kv MLOPS_BASIC_AUTH_PASSWORD "${credentials}")"
     if [[ -z "${basic_password}" ]]; then
       basic_password="$(openssl rand -hex 24)"
@@ -123,7 +168,27 @@ phase_mlops_env() (
   fi
   [[ "${basic_auth}" =~ ^[A-Za-z0-9_.-]+:[^[:space:]:]+$ ]] || die "MLOPS_BASIC_AUTH must contain a single htpasswd entry."
   if [[ ! -f "${htpasswd_file}" ]] || ! cmp -s "${htpasswd_file}" - <<< "${basic_auth}"; then
-    "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${htpasswd_file}" <<< "${basic_auth}"
+    install_nginx_file "${htpasswd_file}" <<< "${basic_auth}"
+  fi
+
+  allow_cidrs="$(get_kv MLOPS_ALLOW_CIDRS "${ENV_FILE}")"
+  local rules=""
+  if [[ -n "${allow_cidrs}" ]]; then
+    local IFS=,
+    for cidr in ${allow_cidrs}; do
+      cidr="${cidr//[[:space:]]/}"
+      [[ -z "${cidr}" ]] && continue
+      [[ "${cidr}" =~ ^[0-9a-fA-F:.]+(/[0-9]{1,3})?$ ]] || die "Invalid CIDR in MLOPS_ALLOW_CIDRS: ${cidr}"
+      rules+="allow ${cidr};"$'\n'
+    done
+    if [[ -n "${rules}" ]]; then
+      rules+="deny all;"$'\n'
+      install_nginx_file "${allowlist_file}" <<< "${rules}"
+    fi
+  fi
+  # The compose bind mount needs the file even when the allow-list is off.
+  if [[ -z "${rules:-}" ]]; then
+    install_nginx_file "${allowlist_file}" <<< "# MLOPS_ALLOW_CIDRS is empty: no IP restriction."
   fi
 
   data_root="$(get_kv LG_DATA_ROOT "${ENV_FILE}")"
@@ -131,6 +196,28 @@ phase_mlops_env() (
   "${SUDO[@]}" install -d -m 0750 -o 10001 -g 10001 "${data_root}/mlflow" "${data_root}/mlflow/artifacts"
   "${SUDO[@]}" install -d -m 0750 -o 472 -g 472 "${data_root}/grafana"
   "${SUDO[@]}" install -d -m 0750 -o 65534 -g 65534 "${data_root}/prometheus" "${data_root}/alertmanager"
+  # db-stats writes, ml-exporter (same uid) reads.
+  "${SUDO[@]}" install -d -m 0755 -o 10001 -g 10001 "${data_root}/mlops-dbstats"
+  # Written on the VM by scripts/oci/ml-incident-vm.sh record; world-readable for ml-exporter.
+  "${SUDO[@]}" install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "${data_root}/incidents"
+)
+
+phase_demo_env() (
+  umask 077
+  local credentials="${COMPOSE_DIR}/.mlops-credentials"
+  local data_root
+
+  ensure_secret AIRFLOW_FERNET_KEY fernet "${credentials}"
+  ensure_secret AIRFLOW_ADMIN_PASSWORD hex24 "${credentials}"
+  ensure_secret AIRFLOW_SECRET_KEY hex32 "${credentials}"
+  ensure_secret AIRFLOW_JWT_SECRET hex32 "${credentials}"
+  ensure_secret AIRFLOW_DB_PASSWORD hex24 "${credentials}"
+  ensure_secret LG_DEMO_ML_WRITER_PASSWORD hex24 "${credentials}"
+
+  data_root="$(get_kv LG_DATA_ROOT "${ENV_FILE}")"
+  data_root="${data_root:-/opt/learnguard/data}"
+  "${SUDO[@]}" install -d -m 0755 -o 10001 -g 10001 \
+    "${data_root}/artifacts-demo" "${data_root}/lake" "${data_root}/oulad_sim"
 )
 # Seed account credentials (advisor/admin). Never prints values, never overwrites existing ones.
 # .app-accounts holds "email:password" lines (0600) so the operator can read them once over SSH.
@@ -175,11 +262,25 @@ phase_env() {
     return 0
   fi
   chmod 0600 "${ENV_FILE}"
+  ensure_jwt_secret
 
   set_kv CORS_ORIGINS "https://${HOST}" "${ENV_FILE}"
   set_kv SERVER_NAME "${HOST}" "${ENV_FILE}"
+  local model_type
+  model_type="$(get_kv LG_MODEL_TYPE "${ENV_FILE}")"
+  set_kv LG_MODEL_TYPE "${model_type:-logistic}" "${ENV_FILE}"
   set_kv LLM_FALLBACK_MODEL "" "${ENV_FILE}"
   set_kv LLM_FALLBACK_API_BASE "" "${ENV_FILE}"
+
+  # Migrate a .env that still holds the retired OpenRouter primary to DeepSeek. The old key is
+  # an OpenRouter key and is blanked so it is never sent to DeepSeek; the presenter sets the new
+  # key with set-secret.sh. Values are not printed.
+  if [[ "$(get_kv LLM_API_BASE "${ENV_FILE}")" == *openrouter.ai* ]]; then
+    set_kv LLM_API_BASE "https://api.deepseek.com" "${ENV_FILE}"
+    set_kv LLM_MODEL "deepseek/deepseek-flash" "${ENV_FILE}"
+    set_kv LLM_API_KEY "" "${ENV_FILE}"
+    log "Migrated LLM provider from OpenRouter to DeepSeek; the old LLM_API_KEY was cleared. Set the DeepSeek key with scripts/oci/set-secret.sh LLM_API_KEY (value redacted)."
+  fi
 
   local llm
   llm="$(get_kv LLM_API_KEY "${ENV_FILE}")"
@@ -199,9 +300,10 @@ phase_env() {
   done < "${ENV_FILE}"
   [[ "${#bad[@]}" -eq 0 ]] || die "Unresolved placeholder(s) in .env: ${bad[*]}"
   phase_app_accounts
-  if [[ "$(get_kv ENABLE_MLOPS "${ENV_FILE}")" == "true" ]]; then
-    phase_mlops_env
-  fi
+  # Always generate missing MLOps/Airflow/demo secrets and files: demo.sh up and a later
+  # ENABLE_* switch need them. Existing values are never changed; nothing is started here.
+  phase_mlops_env
+  phase_demo_env
   log "env phase done."
 }
 
@@ -209,8 +311,15 @@ phase_env() {
 compose_tls() {
   local compose=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_DIR}/docker-compose.prod.yml"
     -f "${COMPOSE_DIR}/docker-compose.tls.yml")
-  if [[ "$(get_kv ENABLE_MLOPS "${ENV_FILE}")" == "true" ]]; then
+  local mlops_on demo_on
+  mlops_on="$(get_kv ENABLE_MLOPS "${ENV_FILE}")"
+  demo_on="$(get_kv ENABLE_DEMO "${ENV_FILE}")"
+  if [[ "${mlops_on}" == "true" || "${demo_on}" == "true" ]]; then
     compose+=(-f "${COMPOSE_DIR}/docker-compose.mlops.yml" --profile mlops)
+  fi
+  if [[ "${demo_on}" == "true" ]]; then
+    compose+=(-f "${COMPOSE_DIR}/docker-compose.demo-stream.yml"
+      -f "${COMPOSE_DIR}/docker-compose.demo-airflow.yml" --profile demo)
   fi
   "${compose[@]}" "$@"
 }

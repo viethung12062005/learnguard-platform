@@ -92,11 +92,22 @@ if [[ -n "${LG_ML_IMAGE:-}" ]]; then
 fi
 
 COMPOSE_CMD=(docker compose --env-file "${ENV_FILE}" -f "${COMPOSE_FILE}")
-if grep -qx 'ENABLE_MLOPS=true' "${ENV_FILE}"; then
-  if grep -qx 'ENABLE_TLS=true' "${ENV_FILE}"; then
-    COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.tls.yml")
-  fi
+if grep -qx 'ENABLE_TLS=true' "${ENV_FILE}"; then
+  COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.tls.yml")
+fi
+MLOPS_ON=false
+DEMO_ON=false
+if grep -qx 'ENABLE_DEMO=true' "${ENV_FILE}"; then
+  DEMO_ON=true
+  MLOPS_ON=true
+elif grep -qx 'ENABLE_MLOPS=true' "${ENV_FILE}"; then
+  MLOPS_ON=true
+fi
+if [[ "${MLOPS_ON}" == "true" ]]; then
   COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.mlops.yml" --profile mlops)
+fi
+if [[ "${DEMO_ON}" == "true" ]]; then
+  COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.demo-stream.yml" -f "${COMPOSE_DIR}/docker-compose.demo-airflow.yml" --profile demo)
 fi
 "${COMPOSE_CMD[@]}" up -d api frontend
 
@@ -115,6 +126,25 @@ done
 if [[ "${HEALTHY}" != "true" ]]; then
   log "ERROR: Rolled-back containers failed to reach healthy status!"
   exit 1
+fi
+
+# Best-effort: keep always-on MLOps/demo stacks running after a core rollback without failing rollback itself.
+if [[ "${MLOPS_ON}" == "true" ]]; then
+  MLOPS_SERVICES=(mlflow ml-exporter prometheus alertmanager grafana node-exporter cadvisor)
+  # --no-deps below: name the observability helper services when the compose files declare them.
+  DECLARED_SERVICES="$("${COMPOSE_CMD[@]}" config --services)" \
+    || log "WARNING: Could not list compose services; alert helpers may stay down."
+  for svc in db-stats alert-relay; do
+    if grep -qx -- "${svc}" <<<"${DECLARED_SERVICES}"; then
+      MLOPS_SERVICES+=("${svc}")
+    fi
+  done
+  "${COMPOSE_CMD[@]}" up -d --no-recreate --no-deps "${MLOPS_SERVICES[@]}" \
+    || log "WARNING: Best-effort MLOps restart after rollback had warnings."
+fi
+if [[ "${DEMO_ON}" == "true" && -x "${PLATFORM_ROOT}/scripts/oci/demo.sh" ]]; then
+  "${PLATFORM_ROOT}/scripts/oci/demo.sh" up \
+    || log "WARNING: Best-effort demo stack ensure-running after rollback had warnings."
 fi
 
 log "Rollback completed and verified healthy."

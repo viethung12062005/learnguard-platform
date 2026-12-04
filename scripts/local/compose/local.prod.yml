@@ -1,0 +1,37 @@
+# Local overrides for services defined in docker-compose.prod.yml. Loaded by every compose call,
+# including the API-only one used by `demo.sh llm-fail`.
+services:
+  api:
+    environment:
+      LLM_FAULT_INJECTION_ENABLED: ${LLM_FAULT_INJECTION_ENABLED:-false}
+      LLM_FAULT_MODE: ${LLM_FAULT_MODE:-}
+
+  frontend:
+    ports: !override
+      - "127.0.0.1:${HTTP_PORT:?}:80"
+
+  # Deterministic OpenAI-compatible stand-in, so briefs work without a provider key.
+  llm-stub:
+    image: python:3.12.16-slim-bookworm
+    container_name: lg-llm-stub
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    command: [python, -I, -B, /opt/local/llm_stub.py]
+    volumes:
+      - ../../scripts/local/services:/opt/local:ro
+    networks: [lg_frontend_net]
+    healthcheck:
+      test: [CMD, python, -I, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 64m
+
+volumes:
+  pg_data:
+    name: lg_local_pg_data
+  ollama_models:
+    name: lg_local_ollama_models
+  prometheus_data:
+    name: lg_local_prometheus_data

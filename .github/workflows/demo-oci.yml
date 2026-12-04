@@ -6,7 +6,7 @@ on:
       action:
         description: Demo action
         type: choice
-        options: [up, scenario, status, down]
+        options: [prepare, llm-fault, api-outage, reset, status, init-db, up, scenario, down]
         default: status
       scenario:
         description: Scenario for the scenario action
@@ -26,6 +26,10 @@ on:
         description: Optional drift magnitude
         type: string
         required: false
+      minutes:
+        description: "llm-fault only: how long the LLM fault stays on (1-10 minutes)"
+        type: string
+        default: "3"
 
 permissions:
   contents: read
@@ -38,7 +42,8 @@ jobs:
   demo:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # prepare runs every model case: up to 7200 s on the VM plus 600 s for pickup.
+    timeout-minutes: ${{ inputs.action == 'prepare' && 150 || 60 }}
     environment: production
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -61,11 +66,24 @@ jobs:
           DEMO_SCENARIO: ${{ inputs.scenario }}
           DEMO_WEEK: ${{ inputs.drift_week }}
           DEMO_MAGNITUDE: ${{ inputs.magnitude }}
+          DEMO_MINUTES: ${{ inputs.minutes }}
         run: |
           set -euo pipefail
           args=("$DEMO_ACTION")
+          timeout=3000
+          report=false
           case "$DEMO_ACTION" in
-            up|status|down) ;;
+            init-db|up|status|down) ;;
+            prepare) timeout=7200; report=true ;;
+            llm-fault)
+              [[ "$DEMO_MINUTES" =~ ^([1-9]|10)$ ]] || { echo "::error::Minutes must be a whole number from 1 to 10."; exit 1; }
+              args=(llm-window "$DEMO_MINUTES")
+              timeout=$((DEMO_MINUTES * 60 + 900))
+              report=true
+              ;;
+            api-outage) args=(api-outage --yes); timeout=1200; report=true ;;
+            # Never 'demo.sh reset': that one deletes the demo database and lake.
+            reset) args=(restore); timeout=1200; report=true ;;
             scenario)
               case "$DEMO_SCENARIO" in
                 baseline_no_drift|gradual_covariate_drift|new_semester_cohort|corrupted_feed_quarantine|rejected_challenger_guard) ;;
@@ -86,7 +104,8 @@ jobs:
           esac
 
           command_file="$(mktemp)"
-          trap 'rm -f "$command_file"' EXIT
+          output_file="$(mktemp)"
+          trap 'rm -f "$command_file" "$output_file"' EXIT
           # The positional arguments below are allowlisted before interpolation into the command.
           {
             cat <<'REMOTE'
@@ -105,5 +124,17 @@ jobs:
             printf '\n'
           } > "$command_file"
 
+          if [[ "$report" != true ]]; then
+            bash scripts/oci/remote-run.sh --instance-id "$INSTANCE_ID" \
+              --command-file "$command_file" --timeout "$timeout" --tail 10 | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          rc=0
           bash scripts/oci/remote-run.sh --instance-id "$INSTANCE_ID" \
-            --command-file "$command_file" --timeout 3000 --tail 10 | tee -a "$GITHUB_STEP_SUMMARY"
+            --command-file "$command_file" --timeout "$timeout" --tail 0 | tee "$output_file" || rc=$?
+          {
+            printf '## Demo: %s\n\n' "$DEMO_ACTION"
+            bash scripts/oci/demo.sh summary "$output_file"
+            if (( rc != 0 )); then printf '\n**The action failed. If a fault may still be active, run the reset action.**\n'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"

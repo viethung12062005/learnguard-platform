@@ -60,6 +60,9 @@ def dataset_config(demo, context):
         "scenario": params["scenario"] if demo else "weekly_batch",
         "force_retrain": params["force_retrain"],
         "token": token,
+        # ML run ids are derived from the Airflow run; this ties them back to the replayed cohort.
+        "replay_id": run_id if demo else "",
+        "labels": params["labels"] if demo else "available",
         "artifacts": str(DEMO_ARTIFACTS if demo else ARTIFACTS),
     }
 
@@ -129,6 +132,8 @@ def ml_task(task_id, *, demo, mode):
     worker = os.environ.get("LG_AIRFLOW_HOST_CONFIG", "/opt/learnguard/repo/airflow/config")
     data_dir = "{{ ti.xcom_pull(task_ids='data_contract_gate', key='lg_config')['data_dir'] }}"
     token = "{{ ti.xcom_pull(task_ids='data_contract_gate', key='lg_config')['token'] }}"
+    replay_id = "{{ ti.xcom_pull(task_ids='data_contract_gate', key='lg_config')['replay_id'] }}"
+    labels = "{{ ti.xcom_pull(task_ids='data_contract_gate', key='lg_config')['labels'] }}"
     if demo:
         role, db = "lg_demo_ml_writer", "learnguard_demo"
         password = os.environ.get("LG_DEMO_ML_WRITER_PASSWORD", "")
@@ -147,8 +152,14 @@ def ml_task(task_id, *, demo, mode):
     private_environment = {
         "LEARNGUARD_PG_DSN": f"postgresql://{role}:{quote(password, safe='')}@postgres:5432/{quote(db, safe='')}",
     }
+    model_environment = {"LG_MODEL_TYPE": os.environ.get("LG_MODEL_TYPE") or "logistic"}
     if demo:
         private_environment["MLFLOW_REGISTRY_URI"] = "http://mlflow-demo-registry:5000"
+        # Simulated data only: an operator may name a demo approver. Production XGBoost
+        # promotion goes through the ml-oci workflow, never through a scheduled DAG.
+        for name in ("LG_PROMOTION_APPROVED_BY", "LG_PROMOTION_APPROVAL_ID"):
+            if os.environ.get("LG_DEMO_" + name[3:]):
+                model_environment[name] = os.environ["LG_DEMO_" + name[3:]]
     return DockerOperator(
         task_id=task_id,
         doc_md=DOCS[task_id],
@@ -159,9 +170,12 @@ def ml_task(task_id, *, demo, mode):
             "LEARNGUARD_DATA_DIR": data_dir,
             "LEARNGUARD_ARTIFACTS_DIR": str(ARTIFACTS),
             "LEARNGUARD_CUTOFF_DAY": os.environ.get("LEARNGUARD_CUTOFF_DAY", "27"),
+            "LG_REPLAY_RUN_ID": replay_id,
+            "LEARNGUARD_LABELS": labels,
             "MPLCONFIGDIR": "/tmp/learnguard-matplotlib",
             "MLFLOW_TRACKING_URI": "http://mlflow:5000",
             "MLFLOW_EXPERIMENT_NAME": "learnguard-demo" if demo else "learnguard-early-warning",
+            **model_environment,
         },
         private_environment=private_environment,
         mounts=mounts,
@@ -187,6 +201,7 @@ def build_dag(dag_id, *, demo):
             "sim_run_id": Param("demo", type="string", pattern=RUN_ID_PATTERN),
             "drift_week": Param(3, type="integer", minimum=1, maximum=4),
             "drift_magnitude": Param(1.0, type="number", exclusiveMinimum=0, maximum=10),
+            "labels": Param("available", enum=["available", "pending"]),
         })
 
     with DAG(

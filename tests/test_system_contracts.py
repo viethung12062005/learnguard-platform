@@ -120,14 +120,28 @@ def test_prediction_batch_and_evaluation_contract_with_fastapi_backend(
         assert not (set(feats.keys()) & forbidden_demographics)
 
     # 2. Verify BE-MLOPS FastAPI /evaluations endpoints serve all 3 scorecards (data, ml, behavioral)
+    backend_options = {
+        "database_url": "",
+        "app_env": "test",
+        "jwt_secret": "test-secret-contract-check-not-for-production",
+        "evaluations_dir": str(artifacts_dir / "evaluations"),
+        "oulad_data_dir": str(raw_dir),
+    }
+    # With authentication on, the scorecards are not readable anonymously.
+    secured = TestClient(create_app(settings=BackendSettings(auth_required=True, **backend_options)))
+    assert secured.get("/evaluations").status_code == 401
+    assert secured.get(f"/evaluations/{run_id}").status_code == 401
+
+    # No database here, so token users cannot be looked up: read the filesystem-only routes
+    # through the backend's explicit non-production dev principal (admin role required).
     settings = BackendSettings(
-        database_url="",
-        jwt_secret="test-secret-contract-check",
-        evaluations_dir=str(artifacts_dir / "evaluations"),
-        oulad_data_dir=str(raw_dir),
+        auth_required=False,
+        dev_user_id=1,
+        dev_user_email="contract-check@example.invalid",
+        dev_user_role="admin",
+        **backend_options,
     )
-    app = create_app(settings=settings)
-    client = TestClient(app)
+    client = TestClient(create_app(settings=settings))
 
     resp_list = client.get("/evaluations")
     assert resp_list.status_code == 200

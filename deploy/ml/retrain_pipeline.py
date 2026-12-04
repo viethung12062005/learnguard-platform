@@ -22,7 +22,9 @@ Implements ADR-0010 and CMU MLIP Lecture 4-6:
        model & preprocessor with its locked Top-20% production threshold (`M5`), optionally
        upserts to PostgreSQL (`LEARNGUARD_PG_DSN`), and returns exit code 0.
      - If `DRIFT_RETRAIN_RECOMMENDED` (or `force-retrain` / `force_retrain`):
-       Trains Challenger preprocessor + Challenger LogisticRegression v2 model, runs
+       Trains Challenger preprocessor + Challenger model (`--model-type`/`LG_MODEL_TYPE`:
+       LogisticRegression v2, or XGBoost with a Logistic fallback; an XGBoost release is only
+       built with a production approval, see `deploy/ml/xgboost_release.py`), runs
        Champion-vs-Challenger 3-Layer Evaluation Gates (`DataGate` + `MLGate` + `BehavioralGate`),
        and publishes `eval_data.json`, `eval_ml.json`, `eval_behavioral.json` to
        `artifacts/evaluations/<run-id>/`:
@@ -36,8 +38,8 @@ Implements ADR-0010 and CMU MLIP Lecture 4-6:
          report, and returns exit code 1.
        * If all 3 gates pass:
          **PROMOTES Challenger**, packages immutable `model-release.v1` directory,
-         atomically updates `active_release.json` (preserving `previous_release` for
-         instant rollback), and scores M5 with the new validation Top-20% threshold!
+         scores M5 with the new validation Top-20% threshold, and only then atomically
+         updates `active_release.json` (preserving `previous_release` for instant rollback).
   4. Supports `--mode rollback` (with `--target-release-id` / `--rollback-release`):
      Verifies target release integrity, atomically rolls back `active_release.json`,
      and scores M5 with the restored Champion release.
@@ -88,6 +90,7 @@ from learnguard.evaluation.ml_gate import (
     THRESHOLDS as ML_GATE_THRESHOLDS,
 )
 from learnguard.evaluation.scorecard import GateCheck
+from learnguard.ml.adapters import LOGISTIC_MODEL_TYPE
 from learnguard.ml.contracts import (
     PREDICTION_BATCH_SCHEMA_VERSION,
     PredictionBatchExporter,
@@ -140,6 +143,7 @@ from learnguard.ml.training import (
     load_logistic_model_artifact,
     train_logistic_baseline,
 )
+from learnguard.ml.xgboost_training import XGBOOST_MODEL_TYPE, train_xgboost_model
 from learnguard.settings import CUTOFF_DAY
 
 from deploy.ml.behavioral_gate import (
@@ -157,6 +161,18 @@ from deploy.ml.drift_monitor import (
     publish_drift_report,
 )
 from deploy.ml.mlflow_tracking import publish_tracking, write_run_history
+from deploy.ml.xgboost_release import (
+    APPROVAL_ID_ENV,
+    APPROVER_ENV,
+    MODEL_TYPES,
+    alert_budget_scalar_check,
+    champion_scores,
+    load_xgboost_champion,
+    package_xgboost_release,
+    production_approval,
+    resolve_model_type,
+    run_rollback_gate,
+)
 
 ACTIVE_RELEASE_FILENAME = "active_release.json"
 
@@ -204,6 +220,7 @@ _RUN_OUTCOMES = {
     "DETECT_ONLY_COMPLETED": "detect_only",
     "SCORED_WITH_CHAMPION": "skipped",
     "ROLLED_BACK_RELEASE": "skipped",
+    "ROLLBACK_ALREADY_APPLIED": "skipped",
     "REJECT_CHALLENGER_KEEP_CHAMPION": "rejected",
     "BOOTSTRAPPED_CHAMPION": "retrained",
     "PROMOTE_CHALLENGER": "retrained",
@@ -266,7 +283,7 @@ def package_verified_model_release(
     artifacts_dir: Path | str,
     release_id: str,
 ) -> dict[str, Any]:
-    """Package a self-contained immutable `model-release.v1` directory verified by `load_and_verify_model_release`."""
+    """Package a self-contained immutable `model-release.v4` Logistic release verified by `load_and_verify_model_release`."""
     release_id = _validate_run_id(release_id)
     snapshot_path = Path(snapshot_path)
     model_root = Path(model_artifact_dir)
@@ -353,7 +370,12 @@ def package_verified_model_release(
         "candidate_count": 1,
         "production_model": PRODUCTION_CANDIDATE,
         "validation_leader": PRODUCTION_CANDIDATE,
-        "random_forest_b_status": "validation_release_candidate",
+        "model_type": model_manifest["model_type"],
+        "model_contract_hash": model_manifest["model_contract_hash"],
+        "release_status": "production",
+        "operational_role": "fallback",
+        "evidence_status": "validation_only",
+        "scientific_superiority_claim": False,
         "production_threshold": budget.threshold,
         "production_metrics": production_metrics,
         "holdout_accessed": False,
@@ -394,12 +416,21 @@ def package_verified_model_release(
             "schema_version": MODEL_RELEASE_SCHEMA_VERSION,
             "release_id": release_id,
             "created_at": datetime.now(UTC).isoformat(),
+            # Same policy fields upstream `build_model_release` writes for a Logistic release.
             "release_status": "production",
             "production_release_eligible": True,
+            "deployment_eligible": True,
+            "database_write_allowed": True,
+            "allowed_score_splits": ["train", "validation"],
             "eligibility_basis": "incumbent_logistic_validation_policy",
+            "operational_role": "fallback",
+            "evidence_status": "validation_only",
+            "promotion_basis": "incumbent_legacy",
+            "scientific_superiority_claim": False,
             "scientific_evaluation_scope": "validation_only",
             "model_type": model_manifest["model_type"],
             "model_version": model_manifest["model_semantic_version"],
+            "model_contract_hash": model_manifest["model_contract_hash"],
             "model_artifact_dir": "model",
             "model_artifact_sha256": model_manifest["model_artifact_sha256"],
             "preprocessing_artifact_dir": "preprocessor",
@@ -425,8 +456,7 @@ def package_verified_model_release(
             "random_seed": 42,
             "packages": model_manifest["packages"],
             "explanation": model_manifest["explanation"],
-            "production_model_status": "incumbent_production",
-            "random_forest_b_status": "validation_release_candidate",
+            "production_model_status": "verified_fallback",
             "candidate_promotion_eligible": False,
             "holdout_reused": False,
             "holdout_access_policy": "forbidden_prior_consumed",
@@ -469,6 +499,7 @@ def package_verified_model_release(
         "release_dir": str(target),
         "model_dir": str(verified.model_artifact_dir),
         "preprocessing_dir": str(verified.preprocessing_artifact_dir),
+        "model_type": model_manifest["model_type"],
         "model_version": verified.model_version,
         "preprocessor_version": str(preprocessor_manifest["preprocessor_version"]),
         "snapshot_version": verified.snapshot_version,
@@ -490,11 +521,6 @@ def _evaluate_champion_vs_challenger_regression(
     new validation split, preventing "Silent Success" (CMU MLIP Lecture 6).
     """
     try:
-        champ_model_dir = Path(champion_release["model_dir"])
-        champ_pre_dir = Path(champion_release["preprocessing_dir"])
-        champ_estimator = joblib.load(champ_model_dir / "model.joblib")
-        champ_transformer = joblib.load(champ_pre_dir / "preprocessor.joblib")
-
         challenger_model = load_scoring_model(
             challenger_model_dir, new_snapshot_path, challenger_pre_dir
         )
@@ -505,12 +531,7 @@ def _evaluate_champion_vs_challenger_regression(
         challenger_scores = np.asarray(
             challenger_model.predict_positive_proba(prepared.X), dtype=np.float64
         )
-        champ_matrix = np.ascontiguousarray(
-            champ_transformer.transform(prepared.X), dtype=np.float64
-        )
-        champ_scores = np.asarray(
-            champ_estimator.predict_proba(champ_matrix)[:, 1], dtype=np.float64
-        )
+        champ_scores = champion_scores(champion_release, prepared.X)
 
         new_auc = float(roc_auc_score(y_true, challenger_scores))
         old_auc = float(roc_auc_score(y_true, champ_scores))
@@ -574,8 +595,18 @@ def _score_snapshot_with_champion_release(
     champ_pre_dir = Path(champion_release["preprocessing_dir"])
     threshold = float(champion_release.get("production_threshold", 0.5))
 
+    model_manifest = json.loads(
+        (champ_model_dir / "model.manifest.json").read_text(encoding="utf-8")
+    )
+    model_type = model_manifest.get("model_type")
+    if model_type not in (LOGISTIC_MODEL_TYPE, XGBOOST_MODEL_TYPE):
+        raise ValueError(f"champion_model_type_unsupported:{model_type}")
+    is_xgboost = model_type == XGBOOST_MODEL_TYPE
+
     snapshot_splits = load_snapshot_partitions(snapshot_path, SPLITS)
-    if snapshot_splits.snapshot_version == champion_release.get("snapshot_version"):
+    # Upstream `score_snapshot` keeps raw XGBoost artifacts file-only, so a released XGBoost
+    # champion is always scored below, after its release has been verified.
+    if not is_xgboost and snapshot_splits.snapshot_version == champion_release.get("snapshot_version"):
         return score_snapshot(
             snapshot_path,
             champ_model_dir,
@@ -586,13 +617,11 @@ def _score_snapshot_with_champion_release(
         )
 
     # Cross-snapshot Champion inference with strict SHA-256 integrity verification
-    model_manifest = json.loads(
-        (champ_model_dir / "model.manifest.json").read_text(encoding="utf-8")
-    )
     pre_manifest = json.loads(
         (champ_pre_dir / "preprocessor.manifest.json").read_text(encoding="utf-8")
     )
-    if _file_hash(champ_model_dir / "model.joblib") != model_manifest.get(
+    payload = champ_model_dir / str(model_manifest.get("model_payload_filename", "model.joblib"))
+    if _file_hash(payload) != model_manifest.get(
         "model_artifact_sha256"
     ):
         raise ValueError("champion_model_artifact_hash_mismatch")
@@ -601,10 +630,15 @@ def _score_snapshot_with_champion_release(
     ):
         raise ValueError("champion_preprocessor_artifact_hash_mismatch")
 
-    estimator = joblib.load(champ_model_dir / "model.joblib")
-    transformer = joblib.load(champ_pre_dir / "preprocessor.joblib")
-    with np.load(champ_model_dir / SHAP_BACKGROUND_FILENAME) as bg:
-        bg_mean = np.asarray(bg["mean"], dtype=np.float64)
+    if is_xgboost:
+        booster = load_xgboost_champion(champion_release)
+        transformer = booster._bundle._preprocessor
+    else:
+        estimator = joblib.load(champ_model_dir / "model.joblib")
+        transformer = joblib.load(champ_pre_dir / "preprocessor.joblib")
+        with np.load(champ_model_dir / SHAP_BACKGROUND_FILENAME) as bg:
+            bg_mean = np.asarray(bg["mean"], dtype=np.float64)
+        coefs = np.asarray(estimator.coef_[0], dtype=np.float64)
 
     feature_names = tuple(str(x) for x in model_manifest["output_feature_names"])
     model_version = str(model_manifest["model_semantic_version"])
@@ -613,17 +647,22 @@ def _score_snapshot_with_champion_release(
 
     records: list[PredictionRecord] = []
     id_students: list[object] = []
-    coefs = np.asarray(estimator.coef_[0], dtype=np.float64)
 
     for split_name in SPLITS:
         prepared = _prepare_split(split_name, snapshot_splits.frame(split_name))
         matrix = np.ascontiguousarray(
             transformer.transform(prepared.X), dtype=np.float64
         )
-        probabilities = np.asarray(
-            estimator.predict_proba(matrix)[:, 1], dtype=np.float64
-        )
-        shap_matrix = (matrix - bg_mean) * coefs
+        if is_xgboost:
+            probabilities = np.asarray(
+                booster.predict_positive_proba(prepared.X), dtype=np.float64
+            )
+            shap_matrix = booster.explain_many(matrix).values
+        else:
+            probabilities = np.asarray(
+                estimator.predict_proba(matrix)[:, 1], dtype=np.float64
+            )
+            shap_matrix = (matrix - bg_mean) * coefs
         insufficient = prepared.X["insufficient_data"].to_numpy(dtype=bool)
         stats_frame = prepared.X.loc[:, STATS_FEATURE_COLUMNS]
         modules = prepared.keys["code_module"].tolist()
@@ -718,6 +757,7 @@ def _score_snapshot_with_champion_release(
         threshold=threshold,
         no_prediction_rows=counts[PredictionStatus.NO_PREDICTION],
         release_id=str(champion_release.get("release_id", "")),
+        database_write_allowed=True,
     )
 
 
@@ -729,6 +769,8 @@ def _maybe_write_to_database(
     dsn = pg_dsn or os.environ.get("LEARNGUARD_PG_DSN", "")
     if not dsn or scoring_report.status != "ok":
         return scoring_report
+    if not scoring_report.database_write_allowed:
+        raise ValueError("prediction_store_candidate_release_forbidden")
     from learnguard.ml.predictions_store import (
         PredictionStore,
         PredictionStoreConfig,
@@ -773,6 +815,23 @@ def rollback_active_release(
         )
 
     current_rel = pointer.get("current_release") or {}
+    # A retried rollback must not swap the champions back. Without a target, a champion
+    # that is itself the result of a rollback counts as done.
+    already_applied = (
+        current_rel.get("release_id") == target_release_id
+        if target_release_id
+        else bool(current_rel.get("rolled_back_from"))
+    )
+    if already_applied:
+        return 0, PipelineExecutionReport(
+            status="ok",
+            run_id=run_id,
+            mode="rollback",
+            outcome="ROLLBACK_ALREADY_APPLIED",
+            active_release_id=str(current_rel.get("release_id", "")),
+            previous_release_id=current_rel.get("rolled_back_from"),
+            details=f"Champion {current_rel.get('release_id')} is already active; nothing changed.",
+        )
     prev_rel = pointer.get("previous_release")
     history: list[dict[str, Any]] = (
         list(pointer["history"]) if isinstance(pointer.get("history"), list) else []
@@ -780,7 +839,13 @@ def rollback_active_release(
 
     resolved_target: dict[str, Any] | None = None
     if target_release_id:
-        for candidate in ([prev_rel] if prev_rel else []) + list(reversed(history)):
+        known = ([prev_rel] if prev_rel else []) + list(reversed(history))
+        fallbacks = [
+            entry["logistic_fallback"]
+            for entry in [current_rel, *known]
+            if isinstance(entry, dict) and isinstance(entry.get("logistic_fallback"), dict)
+        ]
+        for candidate in known + fallbacks:
             if (
                 isinstance(candidate, dict)
                 and candidate.get("release_id") == target_release_id
@@ -832,9 +897,14 @@ def rollback_active_release(
     resolved_target["rolled_back_at"] = datetime.now(UTC).isoformat()
     resolved_target["rolled_back_from"] = current_rel.get("release_id")
 
-    update_active_release_pointer(artifacts, resolved_target)
+    # Score with the target first; the pointer moves only if that succeeds.
+    batch_output = artifacts / "prediction-batches" / run_id / PREDICTIONS_FILENAME
+    scoring_rep = _score_snapshot_with_champion_release(
+        target_snap, resolved_target, batch_output, run_id=run_id
+    )
+    scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
 
-    # Restore canonical snapshot and run M5 batch scoring with the rolled-back Champion
+    # Restore the canonical snapshot of the rolled-back Champion
     canonical_snapshot_dir = artifacts / "feature_snapshot_m2"
     canonical_snapshot_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(target_snap, canonical_snapshot_dir / "snapshot.parquet")
@@ -842,11 +912,7 @@ def rollback_active_release(
     if target_ledger.is_file():
         shutil.copy2(target_ledger, canonical_snapshot_dir / "snapshot.ledger.json")
 
-    batch_output = artifacts / "prediction-batches" / run_id / PREDICTIONS_FILENAME
-    scoring_rep = _score_snapshot_with_champion_release(
-        target_snap, resolved_target, batch_output, run_id=run_id
-    )
-    scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
+    update_active_release_pointer(artifacts, resolved_target)
 
     _log(
         f"Rolled back active release from {current_rel.get('release_id')} -> "
@@ -885,6 +951,8 @@ def run_continual_pipeline(
     cutoff_day: int = CUTOFF_DAY,
     pg_dsn: str | None = None,
     target_release_id: str | None = None,
+    labels_pending: bool = False,
+    model_type: str | None = None,
 ) -> tuple[int, PipelineExecutionReport]:
     """Execute the end-to-end M1->M2->M3->Drift->(M4->Gates->Release)->M5 continual learning workflow."""
     normalized_mode = "force-retrain" if mode == "force_retrain" else mode
@@ -902,7 +970,8 @@ def run_continual_pipeline(
             run_id = run_id or started_at.strftime("run-%Y%m%dT%H%M%SZ")
             exit_code, report = _run_continual_pipeline(
                 data_dir, artifacts, normalized_mode, baseline_snapshot_path, run_id,
-                min_roc_auc, cutoff_day, pg_dsn, emitted,
+                min_roc_auc, cutoff_day, pg_dsn, labels_pending,
+                resolve_model_type(model_type), emitted,
             )
         return exit_code, report
     finally:
@@ -922,13 +991,23 @@ def run_continual_pipeline(
                 "drift_status": drift.decision if drift else (report.drift_decision if report else None),
                 "max_psi": max_psi if max_psi is not None and math.isfinite(max_psi) else None,
                 "champion_version": None,
+                "champion_release_id": report.active_release_id if report and normalized_mode == "rollback" else None,
+                "rolled_back_from": report.previous_release_id if report and normalized_mode == "rollback" else None,
                 "challenger_version": emitted.challenger_version,
                 "mlflow_run_id": None,
+                "labels": "pending" if labels_pending else "available",
+                # Lineage back to the replayed cohort; set by the orchestrator or the seed run.
+                "replay_run_id": os.environ.get("LG_REPLAY_RUN_ID") or None,
+                "data_source": os.environ.get("LG_DATA_SOURCE") or None,
             }
             pointer = load_active_release_pointer(artifacts) or {}
             current_release = pointer.get("current_release")
             if isinstance(current_release, dict):
                 record["champion_version"] = current_release.get("model_version")
+                if normalized_mode == "rollback" and not record["champion_release_id"]:
+                    record["champion_release_id"] = current_release.get("release_id")
+                if normalized_mode == "rollback" and not record["rolled_back_from"]:
+                    record["rolled_back_from"] = current_release.get("rolled_back_from")
             if os.environ.get("MLFLOW_TRACKING_URI"):
                 record["mlflow_run_id"] = _publish_run_tracking(
                     artifacts, record, report, emitted, min_roc_auc, cutoff_day,
@@ -961,6 +1040,9 @@ def _publish_run_tracking(
     return publish_tracking({
         "record": record,
         "params": {
+            **{key: record.get(key) for key in (
+                "champion_release_id", "rolled_back_from", "labels", "replay_run_id", "data_source",
+            )},
             "cutoff_day": cutoff_day,
             "snapshot_version": report.snapshot_version if report else emitted.snapshot_version,
             "split_definition": json.dumps(SPLIT_RULES, sort_keys=True),
@@ -975,7 +1057,10 @@ def _publish_run_tracking(
         },
         "tags": {
             key: os.environ[env]
-            for key, env in (("git_sha", "LG_GIT_SHA"), ("image_digest", "LG_ML_IMAGE"))
+            for key, env in (
+                ("git_sha", "LG_GIT_SHA"), ("image_digest", "LG_ML_IMAGE"),
+                ("replay_run_id", "LG_REPLAY_RUN_ID"), ("data_source", "LG_DATA_SOURCE"),
+            )
             if os.environ.get(env)
         },
         "artifact_paths": [str(path) for path in paths if path.is_file()],
@@ -995,6 +1080,8 @@ def _run_continual_pipeline(
     min_roc_auc: float,
     cutoff_day: int,
     pg_dsn: str | None,
+    labels_pending: bool,
+    model_type: str,
     emitted: _RunArtifacts,
 ) -> tuple[int, PipelineExecutionReport]:
     data_dir = Path(data_dir)
@@ -1070,7 +1157,8 @@ def _run_continual_pipeline(
     if resolved_baseline is not None:
         drift_monitor = DriftMonitor()
         drift_report = drift_monitor.evaluate(
-            snap.snapshot_path, resolved_baseline, run_id=run_id
+            snap.snapshot_path, resolved_baseline, run_id=run_id,
+            labels_pending=labels_pending,
         )
         emitted.drift_report = drift_report
         drift_report_dir = publish_drift_report(artifacts, drift_report)
@@ -1131,8 +1219,20 @@ def _run_continual_pipeline(
             details="Drift detection completed in detect-only mode.",
         )
 
-    # Determine whether to score directly with Champion or train/evaluate a Challenger
-    should_retrain = (
+    if labels_pending and champion_release is None:
+        return 1, PipelineExecutionReport(
+            status="failed",
+            run_id=run_id,
+            mode=normalized_mode,
+            outcome="NO_CHAMPION_AWAITING_LABELS",
+            snapshot_path=str(snap.snapshot_path),
+            snapshot_version=snap.snapshot_version,
+            details="Cannot train the first champion before labels are verified.",
+        )
+
+    # Determine whether to score directly with Champion or train/evaluate a Challenger.
+    # Without verified labels nothing is trained, not even on request.
+    should_retrain = not labels_pending and (
         champion_release is None
         or normalized_mode == "force-retrain"
         or (
@@ -1185,16 +1285,22 @@ def _run_continual_pipeline(
             details="Scored snapshot with incumbent Champion model (no retraining required).",
         )
 
-    # Step 5: Train Challenger Preprocessor & LogisticRegression v2 Model
+    # Step 5: Train Challenger Preprocessor & Model (Logistic, or XGBoost with its fallback)
     is_cold_start = champion_release is None
+    approval = production_approval()
+    # A first champion is always Logistic: XGBoost has to beat a champion that is already serving.
+    use_xgboost = model_type == "xgboost" and not is_cold_start
     _log(
         f"Training {'initial Champion (cold-start)' if is_cold_start else 'Challenger'} "
-        f"for run_id={run_id} ..."
+        f"model_type={'xgboost' if use_xgboost else 'logistic'} for run_id={run_id} ..."
     )
+    if model_type == "xgboost" and not use_xgboost:
+        _log("No champion yet: bootstrapping Logistic; XGBoost is trained by a later retrain.")
     pre_res = build_preprocessing_artifact(
         snap.snapshot_path, artifacts, run_id=run_id
     )
-    train_res = train_logistic_baseline(
+    train = train_xgboost_model if use_xgboost else train_logistic_baseline
+    train_res = train(
         snap.snapshot_path, pre_res.artifact_dir, artifacts, run_id=run_id
     )
     emitted.model_dir = train_res.artifact_dir
@@ -1274,6 +1380,58 @@ def _run_continual_pipeline(
         run_id=run_id,
     )
 
+    if use_xgboost:
+        ml_card.checks.append(
+            alert_budget_scalar_check(train_res.artifact_dir, pre_res.artifact_dir, snap.snapshot_path)
+        )
+
+    # An XGBoost release embeds a Logistic release of the same snapshot as its rollback target.
+    # That fallback must pass its own gates and XGBoost must not regress against it.
+    fallback_entry: dict[str, Any] | None = None
+    rollback_card = None
+    fallback_failures: list[str] = []
+    challenger_passed = not (
+        data_card.has_failure() or ml_card.has_failure() or behavioral_card.has_failure()
+    )
+    if use_xgboost and challenger_passed:
+        fallback_run = f"{run_id}-logistic"
+        fallback_res = train_logistic_baseline(
+            snap.snapshot_path, pre_res.artifact_dir, artifacts, run_id=fallback_run
+        )
+        fallback_cards = (
+            run_ml_gate(
+                fallback_res.artifact_dir, pre_res.artifact_dir, snap.snapshot_path,
+                run_id=fallback_run, min_roc_auc=min_roc_auc, baseline_model_dir=None,
+            ),
+            run_behavioral_gate(
+                fallback_res.artifact_dir, pre_res.artifact_dir, snap.snapshot_path,
+                run_id=fallback_run,
+            ),
+        )
+        fallback_failures = [
+            f"logistic_fallback_{card.subject}" for card in fallback_cards if card.has_failure()
+        ]
+        if not fallback_failures:
+            fallback_entry = package_verified_model_release(
+                snap.snapshot_path, fallback_res.artifact_dir, pre_res.artifact_dir,
+                artifacts, release_id=f"release-{fallback_run}",
+            )
+            rollback_card = run_rollback_gate(
+                train_res.artifact_dir, pre_res.artifact_dir, snap.snapshot_path,
+                fallback_entry, run_id, min_roc_auc,
+            )
+            regression = next(
+                chk for chk in rollback_card.checks if chk.id == "regression_vs_baseline"
+            )
+            ml_card.checks.append(
+                GateCheck(
+                    "regression_vs_logistic_fallback",
+                    "XGBoost does not regress against its Logistic rollback release",
+                    "fail" if rollback_card.has_failure() else regression.status,
+                    regression.observed, regression.threshold, regression.details,
+                )
+            )
+
     eval_dir = publish_all_evaluation_scorecards(
         artifacts, run_id, [data_card, ml_card, behavioral_card]
     )
@@ -1284,21 +1442,20 @@ def _run_continual_pipeline(
         "behavioral": behavioral_card.summary(),
     }
 
-    any_gate_failed = (
-        data_card.has_failure()
-        or ml_card.has_failure()
-        or behavioral_card.has_failure()
-    )
-    if any_gate_failed:
-        failed_gates = [
-            card.subject
-            for card in (data_card, ml_card, behavioral_card)
-            if card.has_failure()
-        ]
-        _log(
-            f"Challenger FAILED evaluation gates ({', '.join(failed_gates)}). "
-            "Rejecting Challenger and retaining incumbent Champion!"
+    failed_gates = [
+        card.subject
+        for card in (data_card, ml_card, behavioral_card)
+        if card.has_failure()
+    ] + fallback_failures
+    awaiting_approval = use_xgboost and not failed_gates and approval is None
+    if failed_gates or awaiting_approval:
+        reason = (
+            f"XGBoost challenger passed all gates but has no production approval "
+            f"({APPROVER_ENV}, {APPROVAL_ID_ENV}); the Champion is unchanged."
+            if awaiting_approval
+            else f"Challenger rejected due to gate failure in: {', '.join(failed_gates)}"
         )
+        _log(f"{reason} Retaining incumbent Champion!")
         return 1, PipelineExecutionReport(
             status="rejected_challenger",
             run_id=run_id,
@@ -1322,18 +1479,45 @@ def _run_continual_pipeline(
             drift_report_dir=str(drift_report_dir) if drift_report_dir else None,
             evaluation_dir=str(eval_dir),
             gate_summaries=gate_summaries,
-            details=f"Challenger rejected due to gate failure in: {', '.join(failed_gates)}",
+            details=reason,
         )
 
-    # Step 7: All 3 Gates Passed -> Package Immutable Model Release & Atomically Promote
+    # Step 7: All 3 Gates Passed -> Package Immutable Model Release
     release_id = f"release-{run_id}"
-    release_entry = package_verified_model_release(
-        snap.snapshot_path,
-        train_res.artifact_dir,
-        pre_res.artifact_dir,
-        artifacts,
-        release_id=release_id,
+    if use_xgboost:
+        release_entry = package_xgboost_release(
+            snap.snapshot_path, train_res.artifact_dir, pre_res.artifact_dir, artifacts,
+            run_id, release_id, fallback_entry, rollback_card, approval,
+        )
+    else:
+        release_entry = package_verified_model_release(
+            snap.snapshot_path,
+            train_res.artifact_dir,
+            pre_res.artifact_dir,
+            artifacts,
+            release_id=release_id,
+        )
+
+    # Step 8: M5 Batch Scoring with the new release's locked Top-20% threshold
+    batch_output = (
+        artifacts / "prediction-batches" / run_id / PREDICTIONS_FILENAME
     )
+    if use_xgboost:
+        scoring_rep = _score_snapshot_with_champion_release(
+            snap.snapshot_path, release_entry, batch_output, run_id=run_id
+        )
+    else:
+        scoring_rep = score_snapshot(
+            snap.snapshot_path,
+            Path(release_entry["model_dir"]),
+            Path(release_entry["preprocessing_dir"]),
+            batch_output,
+            threshold=float(release_entry["production_threshold"]),
+            run_id=run_id,
+        )
+    scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
+
+    # Step 9: Promote only after scoring succeeded; a failure above keeps the incumbent.
     update_active_release_pointer(artifacts, release_entry)
     emitted.promoted = True
     updated_pointer = load_active_release_pointer(artifacts) or {}
@@ -1344,20 +1528,6 @@ def _run_continual_pipeline(
     shutil.copy2(
         snap.ledger_path, canonical_snapshot_dir / "snapshot.ledger.json"
     )
-
-    # Step 8: M5 Batch Scoring with the promoted release's locked Top-20% threshold
-    batch_output = (
-        artifacts / "prediction-batches" / run_id / PREDICTIONS_FILENAME
-    )
-    scoring_rep = score_snapshot(
-        snap.snapshot_path,
-        Path(release_entry["model_dir"]),
-        Path(release_entry["preprocessing_dir"]),
-        batch_output,
-        threshold=float(release_entry["production_threshold"]),
-        run_id=run_id,
-    )
-    scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
 
     outcome = "BOOTSTRAPPED_CHAMPION" if is_cold_start else "PROMOTE_CHALLENGER"
     _log(
@@ -1544,6 +1714,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target release ID when running --mode rollback (defaults to previous_release)",
     )
     parser.add_argument(
+        "--labels-pending",
+        action="store_true",
+        default=os.environ.get("LEARNGUARD_LABELS") == "pending",
+        help="Outcomes are not verified yet: detect drift and score, but never train",
+    )
+    parser.add_argument(
+        "--model-type",
+        choices=MODEL_TYPES,
+        default=None,
+        help="Model new challengers are trained with (default: LG_MODEL_TYPE, else logistic). "
+        f"Promoting XGBoost also needs {APPROVER_ENV} and {APPROVAL_ID_ENV}.",
+    )
+    parser.add_argument(
         "--pg-dsn",
         type=str,
         default=None,
@@ -1575,6 +1758,8 @@ def main(argv: list[str] | None = None) -> int:
         cutoff_day=args.cutoff_day,
         pg_dsn=args.pg_dsn,
         target_release_id=args.target_release_id,
+        labels_pending=args.labels_pending,
+        model_type=args.model_type,
     )
     print(json.dumps(asdict(report), indent=2, default=str))
     return exit_code

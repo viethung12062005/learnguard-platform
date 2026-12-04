@@ -17,7 +17,7 @@ groups:
         expr: |
           (
             max by (name) (
-              (time() - container_last_seen{job="cadvisor",name=~"lg-(frontend|api|postgres|mlflow|ml-exporter|prometheus|node-exporter|cadvisor|alertmanager|grafana)"}) < bool 90
+              (time() - container_last_seen{job="cadvisor",name=~"lg-(frontend|api|postgres|mlflow|ml-exporter|prometheus|node-exporter|cadvisor|alertmanager|grafana|alert-relay|db-stats)"}) < bool 90
             )
             or on(name) label_replace(vector(0), "name", "lg-frontend", "__name__", ".*")
             or on(name) label_replace(vector(0), "name", "lg-api", "__name__", ".*")
@@ -29,6 +29,8 @@ groups:
             or on(name) label_replace(vector(0), "name", "lg-cadvisor", "__name__", ".*")
             or on(name) label_replace(vector(0), "name", "lg-alertmanager", "__name__", ".*")
             or on(name) label_replace(vector(0), "name", "lg-grafana", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-alert-relay", "__name__", ".*")
+            or on(name) label_replace(vector(0), "name", "lg-db-stats", "__name__", ".*")
           ) and on() (up{job="cadvisor"} == 1)
           or on(name) label_replace(up{job="cadvisor"} == 0, "name", "lg-cadvisor", "__name__", ".*")
 
@@ -138,3 +140,140 @@ groups:
           runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/runbooks/deploy-oci.md
           summary: "cAdvisor không thấy container {{ $labels.name }} đang chạy."
           description: "Kiểm tra docker compose ps và log container trên VM để xác định lỗi khởi động hoặc dừng bất thường."
+
+  # Incident alerts: only these carry incident_kind and are forwarded to GitHub by alert-relay.
+  # Thresholds (uncertainty 0.30, LLM 0.5) are initial values, not calibrated on production data.
+  - name: learnguard-incident-alerts
+    rules:
+      - alert: LearnGuardDataDrift
+        expr: 'learnguard_drift_detected{scope="demo"} == 1'
+        for: 30s
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: data_drift
+          scope: demo
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Báo cáo drift mới nhất đề nghị huấn luyện lại."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=data_drift, scope=demo)."
+      - alert: LearnGuardDataDrift
+        expr: 'learnguard_drift_detected{scope="prod"} == 1'
+        for: 5m
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: data_drift
+          scope: prod
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Báo cáo drift mới nhất đề nghị huấn luyện lại."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=data_drift, scope=prod)."
+      - alert: LearnGuardDataQuarantine
+        expr: 'learnguard_quarantine_active{scope="demo"} == 1'
+        for: 30s
+        labels:
+          severity: critical
+          owner: mlops
+          incident_kind: data_quarantine
+          scope: demo
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Dữ liệu mới nhất bị cô lập bởi cổng chất lượng hoặc kiểm tra ngữ nghĩa."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=data_quarantine, scope=demo)."
+      - alert: LearnGuardDataQuarantine
+        expr: 'learnguard_quarantine_active{scope="prod"} == 1'
+        for: 1m
+        labels:
+          severity: critical
+          owner: mlops
+          incident_kind: data_quarantine
+          scope: prod
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Dữ liệu mới nhất bị cô lập bởi cổng chất lượng hoặc kiểm tra ngữ nghĩa."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=data_quarantine, scope=prod)."
+      - alert: LearnGuardGateRejected
+        expr: 'learnguard_gate_rejected{scope="demo"} == 1'
+        for: 30s
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: gate_rejected
+          scope: demo
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Challenger mới nhất bị evaluation gate từ chối."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=gate_rejected, scope=demo)."
+      - alert: LearnGuardGateRejected
+        expr: 'learnguard_gate_rejected{scope="prod"} == 1'
+        for: 1m
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: gate_rejected
+          scope: prod
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Challenger mới nhất bị evaluation gate từ chối."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=gate_rejected, scope=prod)."
+      - alert: LearnGuardUncertaintySpike
+        expr: 'learnguard_uncertainty_ratio{scope="demo"} > 0.30'
+        for: 30s
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: uncertainty_spike
+          scope: demo
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Tỉ lệ dự đoán cần xem xét thủ công vượt 30%."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=uncertainty_spike, scope=demo)."
+      - alert: LearnGuardUncertaintySpike
+        expr: 'learnguard_uncertainty_ratio{scope="prod"} > 0.30'
+        for: 10m
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: uncertainty_spike
+          scope: prod
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Tỉ lệ dự đoán cần xem xét thủ công vượt 30%."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=uncertainty_spike, scope=prod)."
+      - alert: LearnGuardLLMDegraded
+        expr: '(learnguard_llm_fallback_ratio{scope="prod"} >= 0.5) or (learnguard_llm_call_error_ratio{scope="prod"} >= 0.5)'
+        for: 30s
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: llm_degraded
+          scope: prod
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Ít nhất một nửa brief hoặc lời gọi LLM gần đây bị suy giảm."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=llm_degraded, scope=prod)."
+      - alert: LearnGuardServiceDown
+        expr: 'lg:container_up{name=~"lg-(frontend|api|postgres)"} == 0'
+        for: 1m
+        labels:
+          severity: critical
+          owner: mlops
+          incident_kind: service_down
+          scope: prod
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Dịch vụ lõi {{ $labels.name }} không chạy."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=service_down, scope=prod)."
+      - alert: LearnGuardServiceDown
+        expr: '(time() - max by (name) (max_over_time(container_last_seen{job="cadvisor",name=~"lg-(kafka|stream-producer|stream-consumer|airflow-apiserver|airflow-scheduler)"}[30m])) > 90) and on() (up{job="cadvisor"} == 1)'
+        for: 30s
+        labels:
+          severity: warning
+          owner: mlops
+          incident_kind: service_down
+          scope: demo
+        annotations:
+          runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+          summary: "Dịch vụ demo {{ $labels.name }} không còn được cAdvisor thấy."
+          description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=service_down, scope=demo)."

@@ -10,9 +10,10 @@ on:
       - deploy/digitalocean/docker-compose.*.yml
       - docs/demo/**
       - tests/**
-      - scripts/oci/demo.sh
-      - .github/workflows/ci-de.yml
-      - .github/workflows/demo-oci.yml
+      - scripts/oci/**
+      - scripts/cd/**
+      - runbooks/ml-incident.md
+      - .github/workflows/**
   push:
     branches: [main]
     paths:
@@ -23,9 +24,10 @@ on:
       - deploy/digitalocean/docker-compose.*.yml
       - docs/demo/**
       - tests/**
-      - scripts/oci/demo.sh
-      - .github/workflows/ci-de.yml
-      - .github/workflows/demo-oci.yml
+      - scripts/oci/**
+      - scripts/cd/**
+      - runbooks/ml-incident.md
+      - .github/workflows/**
 
 permissions:
   contents: read
@@ -54,10 +56,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          find deploy/streaming airflow deploy/mlops tests/{streaming,airflow,mlops,ml_tracking,demo} \
+          find deploy/streaming airflow deploy/mlops tests/{streaming,airflow,mlops,ml_tracking,demo,cicd} \
             -type f -name '*.py' -print0 | xargs -0 -r python3 -I -m py_compile
           python3 -I -m py_compile deploy/ml/{retrain_pipeline,mlflow_tracking}.py
-          for suite in streaming airflow mlops ml_tracking demo; do
+          for suite in streaming airflow mlops ml_tracking demo cicd; do
             python3 -I -m unittest discover -s "tests/$suite" -v
           done
       - name: Validate combined production and demo Compose overlays
@@ -72,11 +74,15 @@ jobs:
           LG_ML_WRITER_PASSWORD=ci-placeholder
           JWT_SECRET=ci-placeholder
           SERVER_NAME=learnguard.example.invalid
+          ENABLE_MLOPS=true
+          ENABLE_DEMO=true
           GRAFANA_ADMIN_PASSWORD=ci-placeholder
           AIRFLOW_ADMIN_PASSWORD=ci-placeholder
           AIRFLOW_DB_PASSWORD=ci-placeholder
           AIRFLOW_FERNET_KEY=ci-placeholder
           AIRFLOW_SECRET_KEY=ci-placeholder
+          AIRFLOW_JWT_SECRET=ci-placeholder
+          LG_DEMO_ML_WRITER_PASSWORD=ci-placeholder
           LG_ML_IMAGE=ghcr.io/example/learnguard-ml@sha256:0000000000000000000000000000000000000000000000000000000000000000
           DUMMY
           docker compose --env-file "$dummy_env" \
@@ -90,9 +96,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash -n scripts/oci/demo.sh
+          for script in scripts/oci/{demo,ml-incident-vm,run-deploy}.sh scripts/cd/deploy-do.sh; do
+            bash -n "$script"
+          done
           if command -v shellcheck >/dev/null; then
-            shellcheck scripts/oci/demo.sh
+            shellcheck -x scripts/oci/{demo,ml-incident-vm,run-deploy}.sh scripts/cd/deploy-do.sh
           else
             echo "::notice::ShellCheck is unavailable on this runner."
           fi
@@ -110,4 +118,4 @@ jobs:
             )
             export PATH="$tools_dir:$PATH"
           fi
-          actionlint .github/workflows/{ci-de,demo-oci}.yml
+          actionlint

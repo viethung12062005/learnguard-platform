@@ -11,7 +11,7 @@
 | Champion và challenger là gì? | Champion là release đang hoạt động. Challenger phải qua Data, ML và Behavioral gate và so với champion. Nếu bị từ chối, con trỏ active release vẫn trỏ tới champion. |
 | Theo dõi ở đâu? | Airflow có trạng thái task. Kafka có sự kiện và DLQ. MLflow ghi run, metric và artifact. Prometheus đánh giá rule, Grafana hiển thị metric, Alertmanager định tuyến alert. |
 | OCI tốn bao nhiêu? | Mục tiêu là 0 USD nếu tài nguyên đáp ứng điều kiện Always Free và tổng mức dùng trong tenancy vẫn nằm trong giới hạn. Cấu hình mặc định dùng A1 4 OCPU, 24 GB RAM, boot 50 GB và data 100 GB. Hóa đơn, eligibility và capacity cần kiểm tra trên VM và OCI Console. |
-| Tách quyền như thế nào? | CD dùng danh tính Run Command. Terraform dùng danh tính hạ tầng riêng và môi trường GitHub cần người duyệt. UIs đi qua Nginx HTTPS và Basic Auth. Airflow dùng Docker socket proxy trên mạng riêng. |
+| Tách quyền như thế nào? | CD dùng danh tính Run Command. Terraform dùng danh tính hạ tầng riêng và do người vận hành chạy bằng `scripts/oci/tf.sh`. UIs đi qua Nginx HTTPS và Basic Auth. Airflow dùng Docker socket proxy trên mạng riêng. |
 | Đây là mô hình HA? | Demo chạy trên một VM và một broker Kafka KRaft. Mất VM tạm dừng ứng dụng và pipeline. IP và ổ dữ liệu có thể được giữ qua pause/resume. |
 
 Nguồn trong repo gồm [drift monitor](../../deploy/ml/drift_monitor.py), [retrain pipeline](../../deploy/ml/retrain_pipeline.py), [kiến trúc](ARCHITECTURE.md) và [runbook OCI](../../runbooks/deploy-oci.md).

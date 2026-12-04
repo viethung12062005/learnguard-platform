@@ -1,0 +1,101 @@
+# promtool test rules tests/observability/rules_test.yml (run by test_stack_config.py)
+rule_files:
+  - ../../deploy/mlops/alerts.yml
+evaluation_interval: 15s
+tests:
+  - interval: 15s
+    input_series:
+      - series: 'learnguard_drift_detected{scope="demo",run_id="d1"}'
+        values: '1x40'
+      - series: 'learnguard_drift_detected{scope="prod",run_id="p1"}'
+        values: '1x40'
+      - series: 'learnguard_quarantine_active{scope="demo",run_id="d2"}'
+        values: '1x40'
+      - series: 'learnguard_gate_rejected{scope="demo",run_id="d3"}'
+        values: '1x40'
+      - series: 'learnguard_uncertainty_ratio{scope="demo",run_id="d4"}'
+        values: '0.5x40'
+      - series: 'learnguard_llm_call_error_ratio{scope="prod"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: LearnGuardDataDrift
+        exp_alerts:
+          - exp_labels: {incident_kind: data_drift, scope: demo, run_id: d1, severity: warning, owner: mlops}
+            exp_annotations:
+              runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+              summary: "Báo cáo drift mới nhất đề nghị huấn luyện lại."
+              description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=data_drift, scope=demo)."
+      - eval_time: 1m
+        alertname: LearnGuardDataQuarantine
+        exp_alerts:
+          - exp_labels: {incident_kind: data_quarantine, scope: demo, run_id: d2, severity: critical, owner: mlops}
+            exp_annotations:
+              runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+              summary: "Dữ liệu mới nhất bị cô lập bởi cổng chất lượng hoặc kiểm tra ngữ nghĩa."
+              description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=data_quarantine, scope=demo)."
+      - eval_time: 1m
+        alertname: LearnGuardGateRejected
+        exp_alerts:
+          - exp_labels: {incident_kind: gate_rejected, scope: demo, run_id: d3, severity: warning, owner: mlops}
+            exp_annotations:
+              runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+              summary: "Challenger mới nhất bị evaluation gate từ chối."
+              description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=gate_rejected, scope=demo)."
+      - eval_time: 1m
+        alertname: LearnGuardUncertaintySpike
+        exp_alerts:
+          - exp_labels: {incident_kind: uncertainty_spike, scope: demo, run_id: d4, severity: warning, owner: mlops}
+            exp_annotations:
+              runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+              summary: "Tỉ lệ dự đoán cần xem xét thủ công vượt 30%."
+              description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=uncertainty_spike, scope=demo)."
+      - eval_time: 1m
+        alertname: LearnGuardLLMDegraded
+        exp_alerts:
+          - exp_labels: {incident_kind: llm_degraded, scope: prod, severity: warning, owner: mlops}
+            exp_annotations:
+              runbook_url: https://github.com/viethung12062005/learnguard-platform/blob/main/docs/demo/CONTROL-ROOM.md
+              summary: "Ít nhất một nửa brief hoặc lời gọi LLM gần đây bị suy giảm."
+              description: "Mở dashboard LearnGuard Control Room; xử lý theo docs/demo/CONTROL-ROOM.md (kind=llm_degraded, scope=prod)."
+
+  # Service down: a stopped core container (prod) and a demo container that disappeared.
+  - interval: 15s
+    input_series:
+      - series: 'up{job="cadvisor"}'
+        values: '1x60'
+      - series: 'container_last_seen{job="cadvisor",name="lg-api"}'
+        values: '0x60'
+      - series: 'container_last_seen{job="cadvisor",name="lg-kafka"}'
+        values: '0+15x8 stale'
+      - series: 'container_last_seen{job="cadvisor",name="lg-frontend"}'
+        values: '0+15x60'
+      - series: 'container_last_seen{job="cadvisor",name="lg-postgres"}'
+        values: '0+15x60'
+    promql_expr_test:
+      - expr: count by (scope, name) (ALERTS{alertname="LearnGuardServiceDown",alertstate="firing"})
+        eval_time: 8m
+        exp_samples:
+          - labels: '{scope="demo", name="lg-kafka"}'
+            value: 1
+          - labels: '{scope="prod", name="lg-api"}'
+            value: 1
+
+  # Prod waits longer than demo, and a healthy stack raises no incident.
+  - interval: 15s
+    input_series:
+      - series: 'learnguard_drift_detected{scope="prod",run_id="p1"}'
+        values: '1x40'
+      - series: 'learnguard_gate_rejected{scope="prod",run_id="p2"}'
+        values: '0x40'
+      - series: 'learnguard_llm_fallback_ratio{scope="prod"}'
+        values: '0.2x40'
+    promql_expr_test:
+      - expr: count(ALERTS{incident_kind!="",alertstate="firing"})
+        eval_time: 4m
+        exp_samples: []
+      - expr: count by (alertname) (ALERTS{incident_kind!="",alertstate="firing"})
+        eval_time: 6m
+        exp_samples:
+          - labels: '{alertname="LearnGuardDataDrift"}'
+            value: 1

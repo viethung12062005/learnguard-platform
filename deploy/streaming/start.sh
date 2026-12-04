@@ -13,6 +13,6 @@ fi
     --disable-pip-version-check --retries 3 --timeout 20 -r "$stream_dir/$requirements"
 touch "$venv/ready"
 if [ "${1:-}" = idle ]; then
-    exec sleep infinity
+    exec "$venv/bin/python" "$stream_dir/watch_requests.py"
 fi
 exec "$venv/bin/python" "$stream_dir/$STREAM_ROLE.py" "$@"

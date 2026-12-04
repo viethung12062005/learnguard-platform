@@ -1,6 +1,8 @@
 # OCI production deployment and recovery
 
-Owner: LearnGuard platform team. Last reviewed: 2026-11-29. Review every 90 days.
+For XGBoost training and its required production approval, see [How to train, promote and roll back an XGBoost champion](../docs/04-devops/xgboost-champion.md). Logistic is the default. XGBoost remains opt-in and has a known real-data gate failure (`directional_clicks_monotonicity`: 77.5%, below 95%). When selected, the normal timer path and automated incident remediation do not support XGBoost; run it manually and review the champion before promotion.
+
+Owner: LearnGuard platform team. Last reviewed: 2026-12-04. Review every 90 days.
 
 Use this runbook to set up and operate the OCI production deployment. A failed deployment can interrupt the service; inspect the release and backup before recovery. Do not use this procedure to recreate infrastructure or rotate database credentials.
 
@@ -67,6 +69,23 @@ Expected: `ok`, HTTP 200, with a trusted certificate. First issuance briefly sto
 
 `deploy-do.sh` invokes rollback for its guarded migration, health and smoke failures. Check its log and previous image digests before invoking `scripts/cd/rollback-do.sh --compose-dir /opt/learnguard/deploy/digitalocean` as `lgops` through a secret-free Run Command. Expected: rollback exits zero and HTTPS health returns 200. Database migrations may require a separate restore; do not assume image rollback reverses schema changes. Escalate failed recovery to the platform owner and OCI support.
 
+### Redeploy a recorded release
+
+```bash
+git log --format='%H %ad %s' --date=short origin/main -- deploy/releases/prod.yaml
+gh workflow run cd-oci-prod.yml --ref main -f manifest_commit=<40-hex commit> -f dry_run=true --repo "$GH_REPO"
+```
+
+Expected: the log says `Verified against release run <id>`. The run is the `release-oci.yml` run on main named in the manifest commit message. One of its attempts must have a successful production deploy job whose log lists exactly the manifest's three digests, with successful build/scan and in-run platform-test jobs. Registry tags are not consulted. A hand-written manifest is refused. So is a release whose run record or job log GitHub no longer retains (see the repository's Actions log retention): release a new build instead.
+
+A release recorded before the recorder fix has no in-run platform tests; it needs a successful `ci-platform.yml` push run on main for the same commit. That legacy CI pinned its own upstream commits, so it may not have tested the backend that was built. A `stale manifest label` warning on such a release means its `api`/`ml_batch` source labels are wrong; the warning shows what was built.
+
+Rerun without `dry_run` and approve the `production` environment to deploy.
+
+### Weekly ML timer service
+
+Every deploy writes `learnguard-ml-batch.service` as detect-only and verifies the effective `ExecStart` before changing containers. On `Could not install the detect-only learnguard-ml-batch.service` the previous unit is restored and the deploy fails: inspect `systemctl cat learnguard-ml-batch.service` on the VM, remove any drop-in override, and rerun. A later deploy or rollback failure keeps the detect-only unit. Expected on the VM: `systemctl show --property=ExecStart learnguard-ml-batch.service` shows `--mode detect-only --no-deps --wait-for-lock`.
+
 Pause or resume the VM only via a reviewed Terraform plan changing `infra/oci` variable `vm_enabled`; the operator applies through the infrastructure workflow. Check whether the implementation stops or destroys the instance before approving any plan, and confirm reserved IP and data volume retention. Recheck HTTPS after resume.
 
 ## Cost and troubleshooting
@@ -84,7 +103,7 @@ The temporary nginx Basic Auth realm that protected the site before the backend 
 
 ## Application accounts (advisor and admin)
 
-Nothing is set by hand. On every deploy `bootstrap-app.sh --phase env` generates `JWT_SECRET` (first `.env` only, via `init-prod-secrets.sh`) and a random password for `advisor@learnguard.vn` and `admin@learnguard.vn` (override the emails with `SEED_ADVISOR_EMAIL` / `SEED_ADMIN_EMAIL` in `.env`). It keeps the passwords in `.env` and in `/opt/learnguard/deploy/digitalocean/.app-accounts` (0600, one `email:password` per line), and `run-deploy.sh` then runs the idempotent `seed-users` job; accounts that already exist are skipped. Values are never printed to the deploy log, which OCI Run Command stores.
+Nothing is set by hand. On every deploy `bootstrap-app.sh --phase env` generates `JWT_SECRET` if it is missing (see below) and a random password for `advisor@learnguard.vn` and `admin@learnguard.vn` (override the emails with `SEED_ADVISOR_EMAIL` / `SEED_ADMIN_EMAIL` in `.env`). It keeps the passwords in `.env` and in `/opt/learnguard/deploy/digitalocean/.app-accounts` (0600, one `email:password` per line), and `run-deploy.sh` then runs the idempotent `seed-users` job; accounts that already exist are skipped. Values are never printed to the deploy log, which OCI Run Command stores.
 
 Read them once over SSH as `lgops`, keep them in a password manager, and do not paste them into chat, issues or CI logs:
 
@@ -93,6 +112,27 @@ sudo -u lgops cat /opt/learnguard/deploy/digitalocean/.app-accounts
 ```
 
 To rotate a password, set the new value with `scripts/oci/set-secret.sh SEED_ADMIN_PASSWORD` (same for advisor), set `SEED_FORCE=true`, run `docker compose --profile ops run --rm seed-users`, set `SEED_FORCE=false`, and update the matching line in `.app-accounts`. The deploy fails if `seed-users` fails, so merge the backend pin that contains `learnguard_backend.seed_users` before this change reaches a release.
+
+## Backend authentication settings
+
+The API container runs with `APP_ENV=production` and refuses to start when `JWT_SECRET` is shorter than 32 characters or `AUTH_REQUIRED=false`. `/health` and `/metrics` need no token in backend revisions that expose both; nginx does not publish `/metrics`.
+
+- A missing or placeholder `JWT_SECRET` is generated on the VM by `bootstrap-app.sh --phase env`. An existing value is never rotated.
+- A value shorter than 32 characters stops the deploy in the `env` phase. `deploy-do.sh` repeats the check, and also rejects `AUTH_REQUIRED` other than `true`, before the backup or any container change.
+
+To replace a short secret or rotate it, run on the VM as `lgops` (the value is generated there, so the command is safe to appear in OCI Run Command text):
+
+```bash
+openssl rand -hex 32 | /opt/learnguard/scripts/oci/set-secret.sh JWT_SECRET
+```
+
+Expected: no output, exit zero. Then rerun the deployment so the API container is recreated. All users must sign in again. If the deploy reports `AUTH_REQUIRED`, run `echo true | /opt/learnguard/scripts/oci/set-secret.sh AUTH_REQUIRED`. Verify with `curl -s -o /dev/null -w '%{http_code}\n' https://161-118-219-146.sslip.io/api/predictions`; expected: `401`. To undo a rotation, restore `JWT_SECRET` from the `.env` backup kept with the database backup through an interactive VM session, never through Run Command text.
+
+Token lifetime is `JWT_EXPIRE_MINUTES` (platform default 480; set it in `.env` to change it).
+
+### UI-triggered evaluation runs
+
+Keep `ML_REPO_DIR` unset, which disables `POST /evaluations/run`. Newer backend revisions pass `--evaluations-dir` to `learnguard evaluate all`, and ML pin `72c96cd` does not accept that option. Enable it only together with an ML pin that does, and a writable evaluations mount.
 
 ## Automatic CI/CD from upstream pushes
 

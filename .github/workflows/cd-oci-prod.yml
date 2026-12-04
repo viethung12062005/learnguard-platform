@@ -1,4 +1,9 @@
 name: Deploy production to OCI
+# Production images only come from a gated release:
+#   workflow_call      release-oci.yml passes freshly built digests after its platform tests.
+#   workflow_dispatch  redeploys digests recorded in deploy/releases/prod.yaml on main (now or at an
+#                      earlier main commit), after the platform tests run here. Each digest and source
+#                      is checked against the release run that recorded it, not against current pins.
 on:
   workflow_call:
     inputs:
@@ -9,10 +14,7 @@ on:
       dry_run: {type: boolean, required: false, default: false}
   workflow_dispatch:
     inputs:
-      api_image: {description: 'API image digest (blank uses manifest)', type: string}
-      fe_image: {description: 'Frontend image digest (blank uses manifest)', type: string}
-      ml_image: {description: 'ML image digest (blank uses manifest)', type: string}
-      sha: {description: 'Platform commit (blank uses current commit)', type: string}
+      manifest_commit: {description: 'main commit whose deploy/releases/prod.yaml to redeploy (blank = latest)', type: string}
       dry_run: {description: 'Validate locally without deployment', type: boolean, default: false}
 permissions:
   contents: read
@@ -20,13 +22,26 @@ concurrency:
   group: oci-deploy
   cancel-in-progress: false
 jobs:
+  platform-tests:
+    name: Platform tests (gate for manual deploy)
+    # api_image only exists for workflow_call, where release-oci.yml already ran these tests.
+    if: inputs.api_image == ''
+    uses: ./.github/workflows/ci-platform.yml
   deploy:
+    needs: [platform-tests]
+    if: >-
+      !cancelled() && (needs.platform-tests.result == 'success' ||
+      (inputs.api_image != '' && needs.platform-tests.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
+    permissions:
+      contents: read
+      actions: read   # manual dispatch reads the recording release run, its jobs and deploy log
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Resolve and validate inputs
         id: inputs
@@ -35,22 +50,108 @@ jobs:
           FE_IMAGE: ${{ inputs.fe_image }}
           ML_IMAGE: ${{ inputs.ml_image }}
           SHA: ${{ inputs.sha }}
+          MANIFEST_COMMIT: ${{ inputs.manifest_commit }}
           HOST_IP: ${{ vars.OCI_HOST }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 -m pip install --quiet pyyaml
           python3 - <<'PY'
-          import ipaddress, os, re
+          import ipaddress, json, os, re, subprocess
           import yaml
-          from pathlib import Path
-          manifest = yaml.safe_load(Path('deploy/releases/prod.yaml').read_text())
-          assert manifest['schema'] == 'release-manifest.v2'
-          components = manifest['components']
-          values = {key: os.environ[key] or components[name]['image'] for key, name in [('API_IMAGE','api'), ('FE_IMAGE','frontend'), ('ML_IMAGE','ml_batch')]}
+
+          def read(*command):
+              return subprocess.check_output(command, text=True)
+
+          def load(commit, path):
+              return yaml.safe_load(read('git', 'show', f'{commit}:{path}'))
+
+          def verify_release(commit, sha, components):
+              # The evidence is the release run that recorded this manifest, never the current pins.
+              repo = os.environ['GITHUB_REPOSITORY']
+              history = read('git', 'log', '--format=%B', commit, '--', 'deploy/releases/prod.yaml')
+              recorded = re.search(r'(?:workflow run |/actions/runs/)(\d+)', history)
+              if not recorded:
+                  raise SystemExit('Manifest was not recorded by a release run')
+              url = f'repos/{repo}/actions/runs/{recorded[1]}'
+              run = json.loads(read('gh', 'api', url))
+              if (run['path'].split('@')[0] != '.github/workflows/release-oci.yml'
+                      or run['head_branch'] != 'main' or run['event'] not in ('push', 'workflow_dispatch')
+                      or run['head_repository']['full_name'] != repo):
+                  raise SystemExit(f'Run {recorded[1]} is not a main release run')
+              release = run['head_sha']
+              if subprocess.run(['git', 'merge-base', '--is-ancestor', release, sha]).returncode:
+                  raise SystemExit('Release commit is not on main')
+              # Releases whose own recorder matched across lines never updated api/ml source labels
+              # and predate the platform-test gate inside the release run.
+              legacy = '(?ms)(^  ' in read('git', 'show', f'{release}:.github/workflows/release-oci.yml')
+              wanted = {name: components[part]['image'] for name, part in
+                        (('API_IMAGE', 'api'), ('FE_IMAGE', 'frontend'), ('ML_IMAGE', 'ml_batch'))}
+              # Evidence is per attempt: a later re-run neither adds to nor erases what was deployed.
+              jobs = json.loads(read('gh', 'api', f'{url}/jobs?filter=all&per_page=100'))['jobs']
+              state, tested = {}, None
+              for attempt in sorted({job['run_attempt'] for job in jobs}):
+                  current = {job['name']: job for job in jobs if job['run_attempt'] == attempt}
+                  state.update(current)
+                  deploy = current.get('Deploy to OCI (production) / deploy', {})
+                  if deploy.get('conclusion') != 'success':
+                      continue
+                  # The deploy job's log holds the immutable references it was given; tags can move.
+                  log = read('gh', 'api', f"repos/{repo}/actions/jobs/{deploy['id']}/logs")
+                  seen = {name: set(re.findall(rf'(?m)^\S+Z +{name}: (\S+)\s*$', log)) for name in wanted}
+                  if seen != {name: {image} for name, image in wanted.items()}:
+                      continue
+                  gate = [job['conclusion'] for name, job in state.items()
+                          if name.startswith('Platform tests (gate for publication and deploy) / ')]
+                  built_ok = all(state.get(f'Build & scan ({c}, arm64)', {}).get('conclusion') == 'success'
+                                 for c in ('api', 'ml', 'fe'))
+                  tested = built_ok and bool(gate) and set(gate) == {'success'}
+                  if legacy and built_ok and not gate:
+                      query = f'head_sha={release}&branch=main&event=push&per_page=100'
+                      runs = json.loads(read(
+                          'gh', 'api', f'repos/{repo}/actions/workflows/ci-platform.yml/runs?{query}'))
+                      tested = any(r['head_sha'] == release and r['conclusion'] == 'success'
+                                   for r in runs['workflow_runs'])
+                  if tested:
+                      break
+              if tested is None:
+                  raise SystemExit(f'Run {recorded[1]} has no successful deploy of the manifest digests')
+              if not tested:
+                  raise SystemExit(f'No successful build and platform-test evidence for release {release}')
+              built = load(release, 'deploy/releases/sources.yaml')['components']
+              for component, key in (('api', 'api'), ('frontend', 'fe'), ('ml_batch', 'ml')):
+                  entry, source = components[component], built[key]
+                  if (entry.get('source_repo'), entry.get('source_commit')) != (source['repo'], source['ref']):
+                      # For legacy api/ml the release's sources.yaml (the build input) is authoritative.
+                      if not (legacy and component != 'frontend'):
+                          raise SystemExit(f'Manifest {component} source differs from what release {release} built')
+                      print(f"::warning::{component}: stale manifest label; release built {source['repo']}@{source['ref']}")
+              print(f'Verified against release run {recorded[1]} of {release}')
+
+          names = {'API_IMAGE': 'api', 'FE_IMAGE': 'frontend', 'ML_IMAGE': 'ml_batch'}
+          given = [os.environ[key] for key in (*names, 'SHA')]
+          if all(given):  # called by release-oci.yml with the release it just built and tested
+              values = {key: os.environ[key] for key in names}
+              sha = os.environ['SHA']
+          elif not any(given):  # manual dispatch: only releases recorded on main
+              if os.environ['GITHUB_REF'] != 'refs/heads/main':
+                  raise SystemExit('Manual production deploys run from main only')
+              sha = os.environ['GITHUB_SHA']
+              commit = os.environ['MANIFEST_COMMIT'] or sha
+              if not re.fullmatch(r'[0-9a-f]{40}', commit):
+                  raise SystemExit('manifest_commit must be a 40-hex commit')
+              if subprocess.run(['git', 'merge-base', '--is-ancestor', commit, sha]).returncode:
+                  raise SystemExit('manifest_commit is not on main')
+              manifest = load(commit, 'deploy/releases/prod.yaml')
+              if manifest['schema'] != 'release-manifest.v2':
+                  raise SystemExit('Unsupported release manifest')
+              verify_release(commit, sha, manifest['components'])
+              values = {key: manifest['components'][name]['image'] for key, name in names.items()}
+          else:
+              raise SystemExit('Images and sha must all come from the calling release')
           for key, value in values.items():
               if not re.fullmatch(r'ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}', value):
                   raise SystemExit(f'Invalid immutable image reference: {key}')
-          sha = os.environ['SHA'] or os.environ['GITHUB_SHA']
           if not re.fullmatch(r'[0-9a-f]{40}', sha):
               raise SystemExit('Invalid platform SHA')
           host = str(ipaddress.IPv4Address(os.environ['HOST_IP'])).replace('.', '-') + '.sslip.io'

@@ -1,19 +1,19 @@
 # Trình diễn LearnGuard trong 18 phút
 
-> **Cần kịch bản quay video 8 phút của hệ thống chạy thật?** Xem [VIDEO-RUNBOOK.md](VIDEO-RUNBOOK.md) (kèm ma trận kiểm chứng [COVERAGE.md](COVERAGE.md)). Tài liệu bên dưới là phiên bản trình diễn dài 18 phút chuyên sâu về hạ tầng, Kafka và Airflow.
+> **Cần kịch bản quay video 8 phút của hệ thống chạy thật?** Xem [VIDEO-RUNBOOK.md](VIDEO-RUNBOOK.md) (kèm hướng dẫn vận hành thường trực [MLOPS-ENABLE.md](MLOPS-ENABLE.md) và ma trận kiểm chứng [COVERAGE.md](COVERAGE.md)). Tài liệu bên dưới là phiên bản trình diễn dài 18 phút chuyên sâu về hạ tầng, Kafka và Airflow.
 
 ## Chuẩn bị trước giờ
 
-- Mở sẵn PR có CI xanh, run của workflow Release/CD, một bản tóm tắt Infrastructure `plan`, và ứng dụng tại `https://<host>/`. Kiểm tra `/healthz` trả HTTP 200.
-- Bật stack bằng **Data Engineering demo on OCI → up**. Dùng **status** để xem container và lần chạy ML gần nhất. Đăng nhập trước vào `/grafana/`, `/mlflow/`, `/airflow/` và `/kafka/`. Hai route cuối cần cấu hình proxy của coordinator. Các URL và readiness **cần kiểm tra trên VM**.
-- Prepare the production champion before starting the demo. `up` copies its release and drift baseline into `artifacts-demo`. Demo predictions go to `learnguard_demo`. Find demo runs in the `learnguard-demo` MLflow experiment.
+- Mở sẵn PR có CI xanh, run của workflow Release/CD, một bản `terraform plan` do người vận hành chạy sẵn bằng `scripts/oci/tf.sh` (che giá trị nhạy cảm), và ứng dụng tại `https://<host>/`. Kiểm tra `/healthz` trả HTTP 200.
+- Stack MLOps + demo chạy **thường trực** (`ENABLE_MLOPS=true`, `ENABLE_DEMO=true` trong `.env`, xem [MLOPS-ENABLE.md](MLOPS-ENABLE.md)). Chạy `scripts/oci/demo.sh doctor` để kiểm tra go/no-go và dùng `status` để xem container cùng lần chạy ML gần nhất. Đăng nhập trước vào `/grafana/`, `/mlflow/`, `/airflow/` và `/kafka/`.
+- `demo.sh up` (được gọi tự động khi deploy và idempotent) trains a demo-only champion from simulator data into `artifacts-demo` when none exists; it does not read the production model. Demo predictions go to `learnguard_demo`. Find demo runs in the `learnguard-demo` MLflow experiment (bao gồm cả các lượt xoay vòng định kỳ 6 giờ `sched-*`).
 - Chạy thử ba scenario, lưu run ID và chụp Graph, Kafka, Grafana và MLflow. Xác nhận thứ tự outcome và thời gian trên VM. Nếu dùng lại ảnh, nói rõ đó là bằng chứng từ lần chạy thử.
 
 ## Kịch bản
 
 | Thời lượng | Thao tác và lời dẫn |
 | --- | --- |
-| 00:00–03:00 | Mở **Infrastructure on OCI**. Chạy `plan` hoặc mở bản tóm tắt đã chuẩn bị để chỉ ra địa chỉ resource và hành động. Mở danh sách `pause` / `resume` và giải thích pause giải phóng A1 bằng cách xoá VM và boot volume, giữ IP và ổ dữ liệu. Dùng run đã ghi sẵn để minh họa thao tác pause/resume. |
+| 00:00–03:00 | Mở `infra/oci` và bản `terraform plan` đã chuẩn bị để chỉ ra địa chỉ resource và hành động (repository không có workflow Terraform). Giải thích `vm_enabled=false` xoá VM và giữ VCN, IP tĩnh, ổ dữ liệu. |
 | 03:00–05:00 | Mở PR, tab Checks, CI DE, rồi Release/CD. Chỉ image ARM64 theo digest và bước OCI Run Command. Mở app và trình bày một màn hình cảnh báo sớm có dữ liệu. |
 | 05:00–10:00 | Dispatch `gradual_covariate_drift` with the default week 3 and magnitude 1.0. Follow `demo-gh-<run-id>-<attempt>` in Kafka UI, Airflow **Graph**, and the `learnguard-demo` MLflow experiment. Show the drift report and the demo champion if the challenger passes the gates. Use a rehearsal run if training is still in progress. |
 | 10:00–13:00 | Dispatch `corrupted_feed_quarantine`. Xem bản ghi lỗi trong `lg.vle.events.dlq`, manifest và nhánh `quarantine`. Chỉ sự kiện pipeline và thông báo `LGDemoPipelineEvent` mà task `notify` gửi tới Alertmanager. Đối chiếu champion trước và sau. |
@@ -28,7 +28,7 @@ Ba outcome ở trên là mục tiêu của kịch bản. Kết quả thực tế
 2. Use `scripts/oci/demo.sh reset RUN_ID` on the VM to stop the profile, clear
    demo artifacts and predictions, and remove that run's lake files. Use
    `reset all` to clear every lake run. Kafka and Airflow history remain.
-3. Run `up` to seed the current production champion again. Choose a fresh
+3. Run `up` to train a new simulator demo champion. Choose a fresh
    run ID for the next scenario.
 
 ## Nếu buổi demo gặp lỗi
