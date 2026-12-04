@@ -1,4 +1,8 @@
 name: Deploy production to OCI
+# Production images only come from a gated release:
+#   workflow_call      release-oci.yml passes freshly built digests after its platform tests.
+#   workflow_dispatch  redeploys digests recorded in deploy/releases/prod.yaml on main (now or at an
+#                      earlier main commit), after the platform tests run here.
 on:
   workflow_call:
     inputs:
@@ -9,10 +13,7 @@ on:
       dry_run: {type: boolean, required: false, default: false}
   workflow_dispatch:
     inputs:
-      api_image: {description: 'API image digest (blank uses manifest)', type: string}
-      fe_image: {description: 'Frontend image digest (blank uses manifest)', type: string}
-      ml_image: {description: 'ML image digest (blank uses manifest)', type: string}
-      sha: {description: 'Platform commit (blank uses current commit)', type: string}
+      manifest_commit: {description: 'main commit whose deploy/releases/prod.yaml to redeploy (blank = latest)', type: string}
       dry_run: {description: 'Validate locally without deployment', type: boolean, default: false}
 permissions:
   contents: read
@@ -20,13 +21,23 @@ concurrency:
   group: oci-deploy
   cancel-in-progress: false
 jobs:
+  platform-tests:
+    name: Platform tests (gate for manual deploy)
+    # api_image only exists for workflow_call, where release-oci.yml already ran these tests.
+    if: inputs.api_image == ''
+    uses: ./.github/workflows/ci-platform.yml
   deploy:
+    needs: [platform-tests]
+    if: >-
+      !cancelled() && (needs.platform-tests.result == 'success' ||
+      (inputs.api_image != '' && needs.platform-tests.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Resolve and validate inputs
         id: inputs
@@ -35,22 +46,38 @@ jobs:
           FE_IMAGE: ${{ inputs.fe_image }}
           ML_IMAGE: ${{ inputs.ml_image }}
           SHA: ${{ inputs.sha }}
+          MANIFEST_COMMIT: ${{ inputs.manifest_commit }}
           HOST_IP: ${{ vars.OCI_HOST }}
         run: |
           set -euo pipefail
           python3 -m pip install --quiet pyyaml
           python3 - <<'PY'
-          import ipaddress, os, re
+          import ipaddress, os, re, subprocess
           import yaml
-          from pathlib import Path
-          manifest = yaml.safe_load(Path('deploy/releases/prod.yaml').read_text())
-          assert manifest['schema'] == 'release-manifest.v2'
-          components = manifest['components']
-          values = {key: os.environ[key] or components[name]['image'] for key, name in [('API_IMAGE','api'), ('FE_IMAGE','frontend'), ('ML_IMAGE','ml_batch')]}
+          names = {'API_IMAGE': 'api', 'FE_IMAGE': 'frontend', 'ML_IMAGE': 'ml_batch'}
+          given = [os.environ[key] for key in (*names, 'SHA')]
+          if all(given):  # called by release-oci.yml with the release it just built and tested
+              values = {key: os.environ[key] for key in names}
+              sha = os.environ['SHA']
+          elif not any(given):  # manual dispatch: only releases recorded on main
+              if os.environ['GITHUB_REF'] != 'refs/heads/main':
+                  raise SystemExit('Manual production deploys run from main only')
+              sha = os.environ['GITHUB_SHA']
+              commit = os.environ['MANIFEST_COMMIT'] or sha
+              if not re.fullmatch(r'[0-9a-f]{40}', commit):
+                  raise SystemExit('manifest_commit must be a 40-hex commit')
+              if subprocess.run(['git', 'merge-base', '--is-ancestor', commit, sha]).returncode:
+                  raise SystemExit('manifest_commit is not on main')
+              manifest = yaml.safe_load(subprocess.check_output(
+                  ['git', 'show', f'{commit}:deploy/releases/prod.yaml'], text=True))
+              if manifest['schema'] != 'release-manifest.v2':
+                  raise SystemExit('Unsupported release manifest')
+              values = {key: manifest['components'][name]['image'] for key, name in names.items()}
+          else:
+              raise SystemExit('Images and sha must all come from the calling release')
           for key, value in values.items():
               if not re.fullmatch(r'ghcr\.io/[a-z0-9._/-]+@sha256:[0-9a-f]{64}', value):
                   raise SystemExit(f'Invalid immutable image reference: {key}')
-          sha = os.environ['SHA'] or os.environ['GITHUB_SHA']
           if not re.fullmatch(r'[0-9a-f]{40}', sha):
               raise SystemExit('Invalid platform SHA')
           host = str(ipaddress.IPv4Address(os.environ['HOST_IP'])).replace('.', '-') + '.sslip.io'

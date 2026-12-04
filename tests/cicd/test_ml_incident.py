@@ -29,6 +29,11 @@ if [[ "$*" == *"--mode rollback"* ]]; then
 fi
 """
 
+PG_STATE_STUB = """#!/usr/bin/env bash
+printf 'docker %s\\n' "$*" >> "$STUB_LOG"
+[[ "$1" != inspect ]] || echo "$STUB_PG"
+"""
+
 RUN_ML_STUB = """#!/usr/bin/env bash
 printf 'run-ml %s\\n' "$*" >> "$STUB_LOG"
 [[ -z "${STUB_NEW_CHAMPION:-}" ]] ||
@@ -119,6 +124,36 @@ class Base(unittest.TestCase):
             {"decision": decision, "ground_truth_available": labels, "max_psi": 0.3,
              "psi_by_feature": {f"feature_number_{i}": i / 100 for i in range(20)}},
         )
+
+
+class UnattendedMonitorTest(Base):
+    def test_unattended_monitor_never_starts_services(self) -> None:
+        # The real run-ml.sh, only its fixed log directory redirected.
+        text = (SCRIPT.parent / "run-ml.sh").read_text(encoding="utf-8")
+        fixed = 'LOG_DIR="/var/log/learnguard"'
+        self.assertIn(fixed, text)
+        run_ml = executable(self.tmp / "real-run-ml.sh", text.replace(fixed, f'LOG_DIR="{self.tmp / "log"}"'))
+        oulad = self.data / "oulad"
+        oulad.mkdir(parents=True)
+        for name in ("assessments", "courses", "studentAssessment", "studentInfo", "studentRegistration",
+                     "studentVle", "vle"):
+            (oulad / f"{name}.csv").write_text("x\n", encoding="utf-8")
+        executable(self.tmp / "bin" / "docker", PG_STATE_STUB)
+        self.drift(labels=False)
+        for state, healthy in (("exited/unhealthy", False), ("running/starting", False), ("running/healthy", True)):
+            with self.subTest(state=state):
+                (self.tmp / "calls.log").unlink(missing_ok=True)
+                result = self.run_script("remediate", "data_drift", "prod", "old-run",
+                                         LG_RUN_ML_SH=str(run_ml), STUB_PG=state)
+                report = json.loads(result.stdout)
+                self.assertNotRegex(self.calls(), r" (up|start|restart|create)( |$)")
+                if healthy:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("run --rm --no-deps ml-worker --mode detect-only", self.calls())
+                else:
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(f"postgres is {state}", report["error"])
+                    self.assertNotIn("ml-worker", self.calls())
 
 
 class PayloadAllowlistTest(Base):
@@ -239,7 +274,7 @@ class VmActionTest(Base):
         self.drift(False)
         result = self.ok_json("remediate", "data_drift", "prod", "r1", STUB_OUTCOME="detect_only")
         self.assertEqual(result["action"], "monitor")
-        self.assertIn("run-ml --mode detect-only", self.calls())
+        self.assertIn("run-ml --mode detect-only --no-deps", self.calls())
 
     def test_prod_change_needs_approval(self) -> None:
         self.drift(True)

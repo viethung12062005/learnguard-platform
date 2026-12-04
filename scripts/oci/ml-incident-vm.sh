@@ -361,7 +361,8 @@ remediate() { # kind scope run_id [--approved]
   jq -cn --arg action "${PLAN}" --arg before "${before}" '{action: $action, champion_before: $before}' > "${state}"
   case "${PLAN}" in
     retrain) bash "${LG_RUN_ML_SH}" --mode auto >>"${LOG}" 2>&1 || rc=$? ;;
-    monitor) bash "${LG_RUN_ML_SH}" --mode detect-only >>"${LOG}" 2>&1 || rc=$? ;;
+    # Unattended on prod: --no-deps so diagnosis never starts or recreates a service.
+    monitor) bash "${LG_RUN_ML_SH}" --mode detect-only --no-deps >>"${LOG}" 2>&1 || rc=$? ;;
     restore_llm) bash "${LG_DEMO_SH}" llm-fail off >>"${LOG}" 2>&1 || rc=$? ;;
     recover) bash "${LG_DEMO_SH}" recover >>"${LOG}" 2>&1 || rc=$? ;;
     demo_up) bash "${LG_DEMO_SH}" up >>"${LOG}" 2>&1 || rc=$? ;;
@@ -377,10 +378,14 @@ remediate() { # kind scope run_id [--approved]
       result=rejected
     fi
   fi
+  local error=""
+  [[ "${result}" != failed ]] || error="$(sed -n 's/^.*FAILED[ :]*//p' "${LOG}" | tail -n 1)"
   jq -cn --arg action "${PLAN}" --arg result "${result}" --argjson rc "${rc}" --arg before "${before}" \
-    --arg after "${after}" --argjson run "${run}" --argjson gates "$(gates "${scope}")" --arg log "${LOG##*/}" '
+    --arg after "${after}" --argjson run "${run}" --argjson gates "$(gates "${scope}")" --arg log "${LOG##*/}" \
+    --arg error "${error:0:160}" '
     { action: $action, result: $result, exit_code: $rc, champion_before: $before, champion_after: $after,
-      last_run: (($run.run_id // "none") | .[0:64]), outcome: ($run.outcome // "none"), gates: $gates, log: $log }'
+      last_run: (($run.run_id // "none") | .[0:64]), outcome: ($run.outcome // "none"), gates: $gates, log: $log }
+    + (if $error == "" then {} else {error: $error} end)'
   [[ "${result}" != failed ]] || return 1
 }
 

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -154,9 +156,206 @@ class DeployScriptTest(unittest.TestCase):
         self.assertFalse(pending.exists())
 
 
+BOOTSTRAP_STUB = """#!/usr/bin/env bash
+compose_tls() { docker compose-tls "$@"; }
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  printf 'bootstrap %s\\n' "$*" >> "$STUB_LOG"
+  if [[ "$2" == tls ]]; then
+    [[ "${STUB_TLS_RC:-0}" == 0 ]] || exit "$STUB_TLS_RC"
+    sed -i 's/^ENABLE_TLS=.*/ENABLE_TLS=true/' "$LG_BASE/deploy/digitalocean/.env"
+  fi
+fi
+"""
+
+# run-deploy.sh with the network steps (git sync, public HTTPS probe, image prune) replaced.
+RUN_DEPLOY = (
+    'source "$1"; shift; sync_repo() { :; }; cleanup_old() { :; }; '
+    'check_https() { return "${STUB_HTTPS_RC:-0}"; }; main "$@"'
+)
+PLACEHOLDER = "ghcr.io/o/x@sha256:" + "1" * 64
+
+
+class RunDeployRestoreTest(unittest.TestCase):
+    """A TLS-phase or HTTPS failure must not leave the new release deployed."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.base = self.tmp / "base"
+        scripts = self.base / "scripts"
+        (scripts / "cd").mkdir(parents=True)
+        (scripts / "oci").mkdir()
+        (self.tmp / "bin").mkdir()
+        self.compose = self.base / "deploy" / "digitalocean"
+        self.compose.mkdir(parents=True)
+        for name in ("deploy-do.sh", "rollback-do.sh"):
+            shutil.copy(ROOT / "scripts" / "cd" / name, scripts / "cd" / name)
+            (scripts / "cd" / name).chmod(0o755)
+        executable(scripts / "cd" / "backup-db.sh", "#!/usr/bin/env bash\nexit 0\n")
+        executable(scripts / "cd" / "smoke-test.sh", "#!/usr/bin/env bash\nexit 0\n")
+        executable(scripts / "oci" / "bootstrap-app.sh", BOOTSTRAP_STUB)
+        executable(self.tmp / "bin" / "docker", DOCKER_STUB)
+        (self.compose / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
+        self.env_file = self.compose / ".env"
+        self.last_good = self.compose / "last_good_release.env"
+
+    def write_env(self, image: str, tls: str) -> None:
+        self.env_file.write_text(
+            f"LG_API_IMAGE={image}\nLG_FE_IMAGE={image}\nLG_ML_IMAGE={image}\nENABLE_TLS={tls}\n",
+            encoding="utf-8")
+
+    def run_deploy(self, **env: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "-c", RUN_DEPLOY, "bash", str(ROOT / "scripts" / "oci" / "run-deploy.sh"),
+             "--sha", "c" * 40, "--api-image", NEW, "--fe-image", NEW, "--ml-image", NEW],
+            env={"PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}", "LG_BASE": str(self.base),
+                 "LG_LOG_DIR": str(self.tmp / "log"), "LG_STATE_DIR": str(self.tmp / "state"),
+                 "STUB_LOG": str(self.tmp / "calls.log"), "LG_POLL_SECONDS": "0", **env},
+            capture_output=True, text=True, timeout=90, check=False,
+        )
+
+    def log(self) -> str:
+        return (self.tmp / "log" / f"deploy-{'c' * 40}.log").read_text(encoding="utf-8")
+
+    def status(self) -> str:
+        return json.loads((self.tmp / "state" / "last-deploy.json").read_text(encoding="utf-8"))["status"]
+
+    def test_tls_or_https_failure_restores_the_previous_release(self) -> None:
+        for failure, tls in (("STUB_TLS_RC", "true"), ("STUB_HTTPS_RC", "true"), ("STUB_HTTPS_RC", "false")):
+            with self.subTest(failure=failure, tls=tls):
+                self.write_env(OLD, tls)
+                self.last_good.write_text(
+                    f"LG_API_IMAGE={OLD}\nLG_FE_IMAGE={OLD}\nLG_ML_IMAGE={OLD}\n", encoding="utf-8")
+                result = self.run_deploy(**{failure: "1"})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                env_text = self.env_file.read_text(encoding="utf-8")
+                self.assertNotIn(NEW, env_text, self.log())
+                self.assertIn(f"ENABLE_TLS={tls}", env_text)
+                self.assertNotIn(NEW, self.last_good.read_text(encoding="utf-8"))
+                self.assertFalse((self.compose / "last_good_release.env.pending").exists())
+                self.assertIn("Rollback completed and verified healthy", self.log())
+                self.assertEqual(self.status(), "failed")
+
+    def test_first_install_failure_stops_the_unverified_release(self) -> None:
+        for failure in ("STUB_TLS_RC", "STUB_HTTPS_RC"):
+            with self.subTest(failure=failure):
+                (self.tmp / "calls.log").unlink(missing_ok=True)
+                self.write_env(PLACEHOLDER, "false")
+                result = self.run_deploy(**{failure: "1"})
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("docker stop lg-frontend lg-api",
+                              (self.tmp / "calls.log").read_text(encoding="utf-8"))
+                self.assertNotIn(NEW, self.env_file.read_text(encoding="utf-8"), self.log())
+                self.assertFalse(self.last_good.exists())
+                self.assertFalse((self.compose / "last_good_release.env.pending").exists())
+                self.assertEqual(self.status(), "failed")
+
+    def test_success_promotes_and_restores_nothing(self) -> None:
+        self.write_env(OLD, "true")
+        result = self.run_deploy()
+        self.assertEqual(result.returncode, 0, result.stdout + self.log())
+        self.assertIn(NEW, self.last_good.read_text(encoding="utf-8"))
+        self.assertIn(NEW, self.env_file.read_text(encoding="utf-8"))
+        self.assertNotIn("Rolling back", self.log())
+        self.assertEqual(self.status(), "success")
+
+
+class ManualDeployGateTest(unittest.TestCase):
+    """cd-oci-prod.yml: manual runs are tested and limited to releases recorded on main."""
+
+    def setUp(self) -> None:
+        self.workflow = yaml.safe_load((WORKFLOWS / "cd-oci-prod.yml").read_text(encoding="utf-8"))
+        step = next(s for s in self.workflow["jobs"]["deploy"]["steps"] if s.get("id") == "inputs")
+        self.resolver = step["run"].split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name)
+        self.git("init", "-q", "-b", "main")
+        self.old = self.release("a")
+        self.new = self.release("b")
+        self.git("checkout", "-q", "-b", "side")
+        self.side = self.release("d")
+        self.git("checkout", "-q", "main")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
+             *args],
+            cwd=self.repo, capture_output=True, text=True, timeout=30, check=True,
+        ).stdout.strip()
+
+    def release(self, digit: str) -> str:
+        image = {"image": f"ghcr.io/o/x@sha256:{digit * 64}"}
+        path = self.repo / "deploy" / "releases" / "prod.yaml"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(yaml.safe_dump({
+            "schema": "release-manifest.v2",
+            "components": {"api": image, "frontend": image, "ml_batch": image}}), encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", f"release {digit}")
+        return self.git("rev-parse", "HEAD")
+
+    def resolve(self, **env: str) -> tuple[int, str]:
+        output = self.repo / "output"
+        output.write_text("", encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-c", self.resolver], cwd=self.repo, capture_output=True, text=True,
+            timeout=30, check=False,
+            env={"PATH": os.environ["PATH"], "API_IMAGE": "", "FE_IMAGE": "", "ML_IMAGE": "", "SHA": "",
+                 "MANIFEST_COMMIT": "", "HOST_IP": "192.0.2.1", "GITHUB_SHA": self.new,
+                 "GITHUB_REF": "refs/heads/main", "GITHUB_OUTPUT": str(output), **env},
+        )
+        return result.returncode, output.read_text(encoding="utf-8")
+
+    def test_manual_dispatch_is_tested_and_takes_no_images(self) -> None:
+        inputs = self.workflow[True]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), {"manifest_commit", "dry_run"})
+        jobs = self.workflow["jobs"]
+        self.assertEqual(jobs["platform-tests"]["uses"], "./.github/workflows/ci-platform.yml")
+        self.assertEqual(jobs["platform-tests"]["if"], "inputs.api_image == ''")
+        self.assertIn("platform-tests", jobs["deploy"]["needs"])
+        self.assertIn("needs.platform-tests.result == 'success'", jobs["deploy"]["if"])
+        callers = [p.name for p in WORKFLOWS.glob("*.yml")
+                   if "uses: ./.github/workflows/cd-oci-prod.yml" in p.read_text(encoding="utf-8")]
+        self.assertEqual(callers, ["release-oci.yml"])
+
+    def test_manual_dispatch_redeploys_only_releases_recorded_on_main(self) -> None:
+        for commit, digit in (("", "b"), (self.old, "a")):
+            with self.subTest(commit=commit):
+                rc, output = self.resolve(MANIFEST_COMMIT=commit)
+                self.assertEqual(rc, 0)
+                self.assertIn(f"api_image=ghcr.io/o/x@sha256:{digit * 64}", output)
+                self.assertIn(f"sha={self.new}", output)
+        arbitrary = f"ghcr.io/o/x@sha256:{'e' * 64}"
+        for name, env in (
+            ("off-main manifest", {"MANIFEST_COMMIT": self.side}),
+            ("ref name", {"MANIFEST_COMMIT": "side"}),
+            ("branch run", {"GITHUB_REF": "refs/heads/side"}),
+            ("injected image", {"API_IMAGE": arbitrary}),
+        ):
+            with self.subTest(name):
+                rc, output = self.resolve(**env)
+                self.assertNotEqual(rc, 0)
+                self.assertNotIn("api_image", output)
+
+    def test_gated_release_call_passes_its_digests(self) -> None:
+        image = f"ghcr.io/o/x@sha256:{'e' * 64}"
+        rc, output = self.resolve(API_IMAGE=image, FE_IMAGE=image, ML_IMAGE=image, SHA=self.new)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"ml_image={image}", output)
+
+
 class WorkflowGateTest(unittest.TestCase):
     def load(self, name: str) -> dict:
         return yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+
+    def test_weekly_ml_timer_takes_the_shared_lock(self) -> None:
+        text = (ROOT / "infra" / "oci" / "cloud-init.yaml").read_text(encoding="utf-8")
+        self.assertRegex(text, r"ExecStart=/usr/bin/flock [^\n]*/opt/learnguard/\.ml\.lock [^\n]*ml-worker")
+        # Editing cloud-init must never replace the running VM.
+        main_tf = (ROOT / "infra" / "oci" / "main.tf").read_text(encoding="utf-8")
+        self.assertRegex(main_tf, r"ignore_changes\s*=\s*\[metadata")
 
     def test_release_deploy_needs_platform_tests(self) -> None:
         jobs = self.load("release-oci.yml")["jobs"]

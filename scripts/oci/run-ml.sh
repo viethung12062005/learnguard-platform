@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Run the ML pipeline (drift -> retrain -> score -> evaluate) ON the VM as lgops, invoked through OCI Run Command.
-#   run-ml.sh --mode auto|detect-only|force-retrain
+#   run-ml.sh --mode auto|detect-only|force-retrain [--no-deps]
+#   --no-deps: never start or recreate services; fail unless postgres is already running and healthy.
 # Everything verbose goes to /var/log/learnguard/ml-<mode>-<ts>.log; stdout stays SHORT (Run Command truncates
 # output at ~1 KB, keeping the head), so we print only a final one-line summary.
 set -euo pipefail
 
 MODE="auto"
+NO_DEPS=false
 LG_BASE="${LG_BASE:-/opt/learnguard}"
 COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
 LOG_DIR="/var/log/learnguard"
@@ -15,6 +17,7 @@ OULAD_FILES=(assessments.csv courses.csv studentAssessment.csv studentInfo.csv s
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) MODE="$2"; shift 2 ;;
+    --no-deps) NO_DEPS=true; shift ;;
     -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
@@ -49,11 +52,19 @@ if awk -v k=ENABLE_MLOPS '
 ' .env; then
   COMPOSE+=(-f docker-compose.mlops.yml --profile mlops)
 fi
-log "starting postgres dependency + ml-worker mode=${MODE} (log: ${LOG})"
-"${COMPOSE[@]}" up -d postgres >>"${LOG}" 2>&1
+RUN_FLAGS=(--rm)
+if [[ "${NO_DEPS}" == "true" ]]; then
+  PG_STATE="$(docker inspect --format '{{.State.Status}}/{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' lg-postgres 2>/dev/null || echo missing)"
+  [[ "${PG_STATE}" == running/healthy ]] || fail "dependency postgres is ${PG_STATE}, not running/healthy; nothing was started"
+  RUN_FLAGS+=(--no-deps)
+  log "starting ml-worker mode=${MODE} without dependencies (log: ${LOG})"
+else
+  log "starting postgres dependency + ml-worker mode=${MODE} (log: ${LOG})"
+  "${COMPOSE[@]}" up -d postgres >>"${LOG}" 2>&1
+fi
 START="$(date +%s)"
 set +e
-"${COMPOSE[@]}" --profile batch run --rm ml-worker --mode "${MODE}" >>"${LOG}" 2>&1
+"${COMPOSE[@]}" --profile batch run "${RUN_FLAGS[@]}" ml-worker --mode "${MODE}" >>"${LOG}" 2>&1
 RC=$?
 set -e
 ELAPSED=$(( $(date +%s) - START ))

@@ -66,7 +66,8 @@ write_files:
       Type=oneshot
       User=lgops
       WorkingDirectory=/opt/learnguard/deploy/digitalocean
-      ExecStart=/usr/bin/docker compose -f docker-compose.prod.yml --profile batch run --rm ml-worker --mode auto
+      # Shares /opt/learnguard/.ml.lock with run-ml.sh, demo.sh and incident rollback (waits up to 1 h).
+      ExecStart=/usr/bin/flock -w 3600 -E 75 /opt/learnguard/.ml.lock /usr/bin/docker compose -f docker-compose.prod.yml --profile batch run --rm ml-worker --mode auto
       StandardOutput=journal
       StandardError=journal
 

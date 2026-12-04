@@ -14,8 +14,10 @@
 #        -> deploy-do.sh (guard, backup, migrate, rolling update, smoke, auto-rollback)
 #        -> bootstrap-app.sh --phase tls -> HTTPS check on https://<host>/healthz
 #        -> only then promote last_good_release.env.pending to last_good_release.env.
+#        If the tls phase or the HTTPS check fails, the previous release is restored with
+#        rollback-do.sh; on a first install (no previous release) api and frontend are stopped.
 # Logs:   /var/log/learnguard/deploy-<sha>.log     Status: /var/lib/learnguard/last-deploy.json
-# Exit:   non-zero on any failure (deploy-do.sh rolls back automatically on its own failures).
+# Exit:   non-zero on any failure, also after a successful restore.
 #
 # NOTE: deploy-do.sh's smoke test calls plain http://127.0.0.1:80 and would see 301 redirects
 # once TLS is on, so ENABLE_TLS is switched to false for the deploy step and the tls phase
@@ -38,10 +40,11 @@ ENV_FILE="${COMPOSE_DIR}/.env"
 
 SHA=""; API_IMAGE=""; FE_IMAGE=""; ML_IMAGE=""; HOST="${DEFAULT_HOST}"; STAGING=false; DRY_RUN=false
 STARTED=""; STATUS="running"; TLS_WAS_ON=false; TLS_FLIPPED=false
+UNVERIFIED=false; PREV_IMAGES=()
 
 log() { printf '[run-deploy] %s - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,23p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 # --- pure helpers (unit-tested) ----------------------------------------------
 valid_sha() { [[ "$1" =~ ^[0-9a-f]{40}$ ]]; }
@@ -87,11 +90,35 @@ write_status() { # $1 = status, $2 = finished (may be empty)
   mv -f "${tmp}" "${LG_STATE_DIR}/last-deploy.json"
 }
 
+# The new images are running but were not verified: put the previous state back.
+restore_previous() {
+  local last_good="${COMPOSE_DIR}/last_good_release.env" pair
+  set_kv ENABLE_TLS "${TLS_WAS_ON}" "${ENV_FILE}" || log "ERROR: could not restore ENABLE_TLS"
+  rm -f "${last_good}.pending"
+  if [[ -s "${last_good}" ]]; then
+    log "TLS/HTTPS verification failed: starting rollback to the previous release."
+    if "${LG_BASE}/scripts/cd/rollback-do.sh" --compose-dir "${COMPOSE_DIR}"; then
+      log "rollback finished: previous release restored (database migrations are not reverted)."
+    else
+      log "CRITICAL: rollback failed; the unverified release may still be running. Restore by hand."
+    fi
+    return 0
+  fi
+  log "ERROR: first install, no previous release to restore: stopping api and frontend (rollback)."
+  # Put the old .env image values back so a retry never records the unverified images as known good.
+  for pair in "${PREV_IMAGES[@]}"; do
+    set_kv "${pair%%=*}" "${pair#*=}" "${ENV_FILE}" || log "ERROR: could not restore ${pair%%=*}"
+  done
+  docker stop lg-frontend lg-api || log "CRITICAL: could not stop the unverified api/frontend containers."
+}
+
 on_exit() {
   local rc=$?
   trap - EXIT
   if [[ "${rc}" -ne 0 ]]; then STATUS="failed"; fi
-  if [[ "${TLS_FLIPPED}" == "true" && "${TLS_WAS_ON}" == "true" ]]; then
+  if [[ "${rc}" -ne 0 && "${UNVERIFIED}" == "true" ]]; then
+    restore_previous
+  elif [[ "${TLS_FLIPPED}" == "true" && "${TLS_WAS_ON}" == "true" ]]; then
     # deploy-do.sh ran with TLS off; bring HTTPS back on whatever happened (best effort).
     log "Restoring ENABLE_TLS=true and TLS overlay after deploy attempt."
     set_kv ENABLE_TLS true "${ENV_FILE}" || true
@@ -235,14 +262,22 @@ main() {
     log "ENABLE_TLS temporarily false so deploy-do.sh smoke test can use http://127.0.0.1:80."
   fi
 
+  local key
+  for key in LG_API_IMAGE LG_FE_IMAGE LG_ML_IMAGE; do
+    PREV_IMAGES+=("${key}=$(get_kv "${key}" "${ENV_FILE}")")
+  done
+
+  # deploy-do.sh rolls back its own failures; from its success until promotion, restoring is on us.
   "${LG_BASE}/scripts/cd/deploy-do.sh" --compose-dir "${COMPOSE_DIR}" --defer-last-good \
     --api-image "${API_IMAGE}" --fe-image "${FE_IMAGE}" --ml-image "${ML_IMAGE}"
+  UNVERIFIED=true
 
   "${bootstrap}" --phase tls "${bs_args[@]}"
   TLS_FLIPPED=false   # the tls phase already set ENABLE_TLS=true and re-applied the overlay
 
   check_https || die "HTTPS check failed for https://${HOST}/healthz"
   promote_last_good
+  UNVERIFIED=false
   STATUS="success"
   cleanup_old
 }

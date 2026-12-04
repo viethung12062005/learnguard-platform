@@ -47,12 +47,14 @@ triage, diagnose, remediate, verify, rollback (only when needed), record.
 | Kind | prod | demo | Approval (prod) |
 | --- | --- | --- | --- |
 | `data_drift` with labels and retraining recommended | `retrain` (`run-ml.sh --mode auto`) | `hold` | yes |
-| `data_drift` otherwise | `monitor` (`--mode detect-only`), champion kept | `hold` | no |
+| `data_drift` otherwise | `monitor` (`--mode detect-only --no-deps`), champion kept | `hold` | no |
 | `data_quarantine`, `gate_rejected` | `hold` | `hold` | no |
 | `llm_degraded` with the demo fault override present | `restore_llm` (`demo.sh llm-fail off`) | same | yes (both scopes) |
 | `llm_degraded` otherwise | `hold` (diagnosis only) | `hold` | no |
 | `uncertainty_spike` | `monitor` | `hold` | no |
 | `service_down` | `recover` (`demo.sh recover`) | `demo_up` (`demo.sh up`) | yes |
+
+`monitor` never starts or recreates a service: if `lg-postgres` is not running and healthy the remediation fails and its JSON `error` says so. Handle that as `service_down`.
 
 `hold` changes nothing: investigate with the diagnosis artifact. There is one API container, so alerts report `llm_degraded` as `scope=prod` even for the demo fault, and `restore_llm` always needs approval. A `run_id` of `none` is replaced by `gh-<workflow run id>`. The poll fallback does not carry the alert `run_id`; diagnosis then uses the newest report. Demo retraining is done by the demo Airflow DAG; use a scenario replay.
 
@@ -73,6 +75,19 @@ bash /opt/learnguard/scripts/oci/ml-incident-vm.sh diagnose data_drift prod
 bash /opt/learnguard/scripts/oci/ml-incident-vm.sh verify data_drift prod
 ```
 
+## Redeploy a previous known-good release
+
+Production deploys accept no free-form image digests. A manual run of `cd-oci-prod.yml` on `main` takes the digests from `deploy/releases/prod.yaml` as committed on `main`, runs the platform tests, then waits for `production` approval. The platform scripts and compose files come from current `main`; only the images come from the chosen manifest, and database migrations are not reverted.
+
+```bash
+git log --format='%H %ad %s' --date=short origin/main -- deploy/releases/prod.yaml
+gh workflow run cd-oci-prod.yml --ref main -f manifest_commit=<40-hex commit from the list>
+```
+
+Omit `manifest_commit` to redeploy the latest recorded release. A release is only in this history once its `release/record-<sha>` pull request is merged.
+
+If the TLS phase or the HTTPS check of a deploy fails, `run-deploy.sh` restores the previous release itself and still exits non-zero. On a first install there is nothing to restore, so it stops `lg-api` and `lg-frontend`. If the log says `CRITICAL: rollback failed`, run `scripts/cd/rollback-do.sh --compose-dir /opt/learnguard/deploy/digitalocean` on the VM.
+
 ## Failures
 
 | Symptom | Action |
@@ -83,4 +98,12 @@ bash /opt/learnguard/scripts/oci/ml-incident-vm.sh verify data_drift prod
 | No JSON result from the VM | Check that the instance is running and the Run Command plugin is active; read the uploaded transcript |
 | `rollback_failed` | Follow `runbooks/drift-and-retraining-runbook.md` and restore the champion by hand |
 
-Known gap: the weekly ML timer defined in `infra/oci` cloud-init does not take `/opt/learnguard/.ml.lock`, so it can overlap an incident retrain or rollback.
+Known gap: the weekly ML timer takes `/opt/learnguard/.ml.lock` only on VMs created from the current `infra/oci/cloud-init.yaml`. Terraform ignores `metadata` changes, so an existing VM keeps the old unit until an operator adds the lock there:
+
+```bash
+sudo sed -i 's#^ExecStart=/usr/bin/docker compose#ExecStart=/usr/bin/flock -w 3600 -E 75 /opt/learnguard/.ml.lock /usr/bin/docker compose#' /etc/systemd/system/learnguard-ml-batch.service
+sudo systemctl daemon-reload
+systemctl cat learnguard-ml-batch.service
+```
+
+Expected: `ExecStart` starts with `/usr/bin/flock`.
