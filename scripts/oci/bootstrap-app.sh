@@ -130,6 +130,16 @@ ensure_jwt_secret() {
 }
 
 # --- phase: env --------------------------------------------------------------
+# Write stdin to a file nginx (gid 101) can read. Goes through a regular temp file: installing
+# straight from /dev/stdin over an existing file fails on some hosts.
+install_nginx_file() (
+  umask 077
+  source_file="$(mktemp)"
+  trap 'rm -f "${source_file}"' EXIT
+  cat > "${source_file}"
+  "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 "${source_file}" "$1"
+)
+
 phase_mlops_env() (
   umask 077
   local credentials="${COMPOSE_DIR}/.mlops-credentials"
@@ -158,7 +168,7 @@ phase_mlops_env() (
   fi
   [[ "${basic_auth}" =~ ^[A-Za-z0-9_.-]+:[^[:space:]:]+$ ]] || die "MLOPS_BASIC_AUTH must contain a single htpasswd entry."
   if [[ ! -f "${htpasswd_file}" ]] || ! cmp -s "${htpasswd_file}" - <<< "${basic_auth}"; then
-    "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${htpasswd_file}" <<< "${basic_auth}"
+    install_nginx_file "${htpasswd_file}" <<< "${basic_auth}"
   fi
 
   allow_cidrs="$(get_kv MLOPS_ALLOW_CIDRS "${ENV_FILE}")"
@@ -173,13 +183,12 @@ phase_mlops_env() (
     done
     if [[ -n "${rules}" ]]; then
       rules+="deny all;"$'\n'
-      "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${allowlist_file}" <<< "${rules}"
+      install_nginx_file "${allowlist_file}" <<< "${rules}"
     fi
   fi
   # The compose bind mount needs the file even when the allow-list is off.
   if [[ -z "${rules:-}" ]]; then
-    "${SUDO[@]}" install -T -m 0640 -o "$(id -u)" -g 101 /dev/stdin "${allowlist_file}" \
-      <<< "# MLOPS_ALLOW_CIDRS is empty: no IP restriction."
+    install_nginx_file "${allowlist_file}" <<< "# MLOPS_ALLOW_CIDRS is empty: no IP restriction."
   fi
 
   data_root="$(get_kv LG_DATA_ROOT "${ENV_FILE}")"
