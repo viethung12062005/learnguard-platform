@@ -86,14 +86,17 @@ Script `restore-db.sh` tự động:
 
 ---
 
-## 5. Quy trình 4 — Xử lý Sự cố Dịch vụ LLM (OpenRouter Outage / Rate-Limit)
+## 5. Quy trình 4 — Xử lý Sự cố Dịch vụ LLM (DeepSeek Outage / Rate-Limit)
+
+Nhà cung cấp LLM chính là DeepSeek (`LLM_MODEL=deepseek/deepseek-flash`, `LLM_API_BASE=https://api.deepseek.com`).
+Fallback do cấu hình quyết định: mặc định `LLM_FALLBACK_MODEL` để trống, tức không có tầng 1. Lý do: container `ollama` chỉ tồn tại dưới profile `llm-fallback`, nên giá trị mặc định cũ trỏ tới một service không có.
 
 Theo quy chuẩn **SPEC-04** (CMU MLIP Lec 1 & Lec 6 — *Graceful Degradation*):
-- Khi OpenRouter gặp sự cố hoặc quá thời gian chờ (`LLM_TIMEOUT_SECONDS=30`), Backend tự động chuyển sang:
-  1. **Tầng dự phòng 1 (Local LLM Fallback):** Gọi container `lg-ollama` (`ollama/qwen2.5:3b`) trong mạng nội bộ `lg_backend_net`.
-  2. **Tầng dự phòng 2 (Deterministic Template Fallback):** Nếu container `ollama` chưa bật hoặc quá tải, Backend tự động sinh bản tóm tắt có cấu trúc từ 3 tín hiệu SHAP hàng đầu (`top_signals_json`) với trạng thái `status = fallback_review` để cố vấn vẫn làm việc bình thường.
+- Khi DeepSeek gặp sự cố hoặc quá thời gian chờ (`LLM_TIMEOUT_SECONDS=30`), Backend tự động chuyển sang:
+  1. **Tầng dự phòng 1 (tùy chọn, Local LLM Fallback):** Chỉ khi đã bật profile `llm-fallback` và đặt `LLM_FALLBACK_MODEL=ollama/qwen2.5:3b`, `LLM_FALLBACK_API_BASE=http://ollama:11434`. Gọi container `lg-ollama` trong mạng nội bộ `lg_backend_net`.
+  2. **Tầng dự phòng 2 (Deterministic Template Fallback):** Nếu không có tầng 1, hoặc container `ollama` chưa bật hoặc quá tải, Backend tự động sinh bản tóm tắt có cấu trúc từ 3 tín hiệu SHAP hàng đầu (`top_signals_json`) với trạng thái `status = fallback_review` để cố vấn vẫn làm việc bình thường.
 
-Để khởi chạy container `ollama` local trên DigitalOcean Droplet:
+Để khởi chạy container `ollama` local trên DigitalOcean Droplet (chỉ khi dùng tầng 1):
 ```bash
 cd /opt/learnguard/deploy/digitalocean
 docker compose -f docker-compose.prod.yml --profile llm-fallback up -d ollama

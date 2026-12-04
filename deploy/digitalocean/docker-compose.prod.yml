@@ -2,7 +2,7 @@
 # Reference Architecture: docs/architecture/digitalocean-target-architecture.md (ADR-0008)
 #
 # Network Topology:
-#   - lg_frontend_net (bridge): DMZ connecting frontend (Nginx) and api (FastAPI), plus outbound HTTPS for OpenRouter LLM.
+#   - lg_frontend_net (bridge): DMZ connecting frontend (Nginx) and api (FastAPI), plus outbound HTTPS for the DeepSeek LLM API.
 #   - lg_backend_net (bridge, internal: true): Private Data Plane connecting api, postgres, ml-worker, ollama, prometheus.
 #     PostgreSQL has ZERO host port bindings and NO external network route.
 
@@ -87,12 +87,14 @@ services:
       LOGIN_MAX_ATTEMPTS: ${LOGIN_MAX_ATTEMPTS:-5}
       LOGIN_WINDOW_SECONDS: ${LOGIN_WINDOW_SECONDS:-900}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost,https://learnguard.example.com}
-      LLM_MODEL: ${LLM_MODEL:-openrouter/google/gemini-2.5-flash:free}
-      LLM_API_BASE: ${LLM_API_BASE:-https://openrouter.ai/api/v1}
+      # Primary LLM is DeepSeek (LiteLLM). Fallback is OFF by default: the ollama service only
+      # exists under the llm-fallback profile, so an unset fallback must not point at it.
+      LLM_MODEL: ${LLM_MODEL:-deepseek/deepseek-flash}
+      LLM_API_BASE: ${LLM_API_BASE:-https://api.deepseek.com}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL-ollama/qwen2.5:3b}
-      LLM_FALLBACK_API_BASE: ${LLM_FALLBACK_API_BASE-http://ollama:11434}
-      LLM_FALLBACK_API_KEY: ${LLM_FALLBACK_API_KEY:-ollama}
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-}
+      LLM_FALLBACK_API_BASE: ${LLM_FALLBACK_API_BASE:-}
+      LLM_FALLBACK_API_KEY: ${LLM_FALLBACK_API_KEY:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-30}
       LLM_FALLBACK_TIMEOUT_SECONDS: ${LLM_FALLBACK_TIMEOUT_SECONDS:-120}
       LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}

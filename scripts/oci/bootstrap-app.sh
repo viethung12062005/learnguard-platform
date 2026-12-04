@@ -260,6 +260,16 @@ phase_env() {
   set_kv LLM_FALLBACK_MODEL "" "${ENV_FILE}"
   set_kv LLM_FALLBACK_API_BASE "" "${ENV_FILE}"
 
+  # Migrate a .env that still holds the retired OpenRouter primary to DeepSeek. The old key is
+  # an OpenRouter key and is blanked so it is never sent to DeepSeek; the presenter sets the new
+  # key with set-secret.sh. Values are not printed.
+  if [[ "$(get_kv LLM_API_BASE "${ENV_FILE}")" == *openrouter.ai* ]]; then
+    set_kv LLM_API_BASE "https://api.deepseek.com" "${ENV_FILE}"
+    set_kv LLM_MODEL "deepseek/deepseek-flash" "${ENV_FILE}"
+    set_kv LLM_API_KEY "" "${ENV_FILE}"
+    log "Migrated LLM provider from OpenRouter to DeepSeek; the old LLM_API_KEY was cleared. Set the DeepSeek key with scripts/oci/set-secret.sh LLM_API_KEY (value redacted)."
+  fi
+
   local llm
   llm="$(get_kv LLM_API_KEY "${ENV_FILE}")"
   if [[ -z "${llm}" || "${llm}" == *REPLACE_WITH_* ]]; then
