@@ -904,6 +904,7 @@ def run_continual_pipeline(
     cutoff_day: int = CUTOFF_DAY,
     pg_dsn: str | None = None,
     target_release_id: str | None = None,
+    labels_pending: bool = False,
 ) -> tuple[int, PipelineExecutionReport]:
     """Execute the end-to-end M1->M2->M3->Drift->(M4->Gates->Release)->M5 continual learning workflow."""
     normalized_mode = "force-retrain" if mode == "force_retrain" else mode
@@ -921,7 +922,7 @@ def run_continual_pipeline(
             run_id = run_id or started_at.strftime("run-%Y%m%dT%H%M%SZ")
             exit_code, report = _run_continual_pipeline(
                 data_dir, artifacts, normalized_mode, baseline_snapshot_path, run_id,
-                min_roc_auc, cutoff_day, pg_dsn, emitted,
+                min_roc_auc, cutoff_day, pg_dsn, labels_pending, emitted,
             )
         return exit_code, report
     finally:
@@ -943,6 +944,10 @@ def run_continual_pipeline(
                 "champion_version": None,
                 "challenger_version": emitted.challenger_version,
                 "mlflow_run_id": None,
+                "labels": "pending" if labels_pending else "available",
+                # Lineage back to the replayed cohort; set by the orchestrator or the seed run.
+                "replay_run_id": os.environ.get("LG_REPLAY_RUN_ID") or None,
+                "data_source": os.environ.get("LG_DATA_SOURCE") or None,
             }
             pointer = load_active_release_pointer(artifacts) or {}
             current_release = pointer.get("current_release")
@@ -983,7 +988,9 @@ def _publish_run_tracking(
     return publish_tracking({
         "record": record,
         "params": {
-            **{key: record.get(key) for key in ("champion_release_id", "rolled_back_from")},
+            **{key: record.get(key) for key in (
+                "champion_release_id", "rolled_back_from", "labels", "replay_run_id", "data_source",
+            )},
             "cutoff_day": cutoff_day,
             "snapshot_version": report.snapshot_version if report else emitted.snapshot_version,
             "split_definition": json.dumps(SPLIT_RULES, sort_keys=True),
@@ -998,7 +1005,10 @@ def _publish_run_tracking(
         },
         "tags": {
             key: os.environ[env]
-            for key, env in (("git_sha", "LG_GIT_SHA"), ("image_digest", "LG_ML_IMAGE"))
+            for key, env in (
+                ("git_sha", "LG_GIT_SHA"), ("image_digest", "LG_ML_IMAGE"),
+                ("replay_run_id", "LG_REPLAY_RUN_ID"), ("data_source", "LG_DATA_SOURCE"),
+            )
             if os.environ.get(env)
         },
         "artifact_paths": [str(path) for path in paths if path.is_file()],
@@ -1018,6 +1028,7 @@ def _run_continual_pipeline(
     min_roc_auc: float,
     cutoff_day: int,
     pg_dsn: str | None,
+    labels_pending: bool,
     emitted: _RunArtifacts,
 ) -> tuple[int, PipelineExecutionReport]:
     data_dir = Path(data_dir)
@@ -1093,7 +1104,8 @@ def _run_continual_pipeline(
     if resolved_baseline is not None:
         drift_monitor = DriftMonitor()
         drift_report = drift_monitor.evaluate(
-            snap.snapshot_path, resolved_baseline, run_id=run_id
+            snap.snapshot_path, resolved_baseline, run_id=run_id,
+            labels_pending=labels_pending,
         )
         emitted.drift_report = drift_report
         drift_report_dir = publish_drift_report(artifacts, drift_report)
@@ -1154,8 +1166,20 @@ def _run_continual_pipeline(
             details="Drift detection completed in detect-only mode.",
         )
 
-    # Determine whether to score directly with Champion or train/evaluate a Challenger
-    should_retrain = (
+    if labels_pending and champion_release is None:
+        return 1, PipelineExecutionReport(
+            status="failed",
+            run_id=run_id,
+            mode=normalized_mode,
+            outcome="NO_CHAMPION_AWAITING_LABELS",
+            snapshot_path=str(snap.snapshot_path),
+            snapshot_version=snap.snapshot_version,
+            details="Cannot train the first champion before labels are verified.",
+        )
+
+    # Determine whether to score directly with Champion or train/evaluate a Challenger.
+    # Without verified labels nothing is trained, not even on request.
+    should_retrain = not labels_pending and (
         champion_release is None
         or normalized_mode == "force-retrain"
         or (
@@ -1569,6 +1593,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target release ID when running --mode rollback (defaults to previous_release)",
     )
     parser.add_argument(
+        "--labels-pending",
+        action="store_true",
+        default=os.environ.get("LEARNGUARD_LABELS") == "pending",
+        help="Outcomes are not verified yet: detect drift and score, but never train",
+    )
+    parser.add_argument(
         "--pg-dsn",
         type=str,
         default=None,
@@ -1600,6 +1630,7 @@ def main(argv: list[str] | None = None) -> int:
         cutoff_day=args.cutoff_day,
         pg_dsn=args.pg_dsn,
         target_release_id=args.target_release_id,
+        labels_pending=args.labels_pending,
     )
     print(json.dumps(asdict(report), indent=2, default=str))
     return exit_code

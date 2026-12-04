@@ -18,8 +18,17 @@ class DagImportTest(unittest.TestCase):
         self.assertEqual(bag.import_errors, {})
         self.assertEqual(
             set(bag.dags),
-            {"learnguard_drift_retrain", "learnguard_weekly_batch", "learnguard_demo_scheduler"},
+            {
+                "learnguard_drift_retrain", "learnguard_weekly_batch",
+                "learnguard_demo_scheduler", "learnguard_label_arrival",
+            },
         )
+        labels = bag.dags["learnguard_label_arrival"]
+        self.assertFalse(labels.catchup)
+        self.assertEqual(labels.max_active_runs, 1)
+        trigger = labels.get_task("trigger_retrain")
+        self.assertEqual(trigger.upstream_task_ids, {"find_label_batches"})
+        self.assertEqual(trigger.downstream_task_ids, {"mark_processed"})
         for dag_id in ("learnguard_drift_retrain", "learnguard_weekly_batch"):
             dag = bag.dags[dag_id]
             with self.subTest(dag=dag.dag_id):
