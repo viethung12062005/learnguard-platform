@@ -257,6 +257,9 @@ phase_env() {
 
   set_kv CORS_ORIGINS "https://${HOST}" "${ENV_FILE}"
   set_kv SERVER_NAME "${HOST}" "${ENV_FILE}"
+  local model_type
+  model_type="$(get_kv LG_MODEL_TYPE "${ENV_FILE}")"
+  set_kv LG_MODEL_TYPE "${model_type:-logistic}" "${ENV_FILE}"
   set_kv LLM_FALLBACK_MODEL "" "${ENV_FILE}"
   set_kv LLM_FALLBACK_API_BASE "" "${ENV_FILE}"
 

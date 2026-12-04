@@ -11,7 +11,7 @@ on:
         options: [detect-only, auto, force-retrain]
         default: detect-only
       model_type:
-        description: "Challenger model; default = LG_MODEL_TYPE on the VM (xgboost when unset)"
+        description: "Challenger model; default = LG_MODEL_TYPE on the VM, or logistic when unset"
         type: choice
         options: [default, xgboost, logistic]
         default: default

@@ -1,5 +1,7 @@
 # Runbook: ML incidents handled by GitHub Actions
 
+Production retraining defaults to Logistic. XGBoost is an explicit opt-in and requires production approval; its current real-data directional_clicks_monotonicity gate is 77.5% against a 95% threshold. The recurring timer and automated incident remediation paths do not support XGBoost; use the manual OCI workflow and review its result before promotion. See [XGBoost champion operations](../docs/04-devops/xgboost-champion.md).
+
 Owner: MLOps. Last reviewed: 2026-12-04. Workflow: `.github/workflows/ml-incident.yml`. VM script: `scripts/oci/ml-incident-vm.sh`.
 
 ## Prerequisites (one-time, repository admin)

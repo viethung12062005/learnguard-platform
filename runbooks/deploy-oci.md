@@ -1,5 +1,7 @@
 # OCI production deployment and recovery
 
+For XGBoost training and its required production approval, see [How to train, promote and roll back an XGBoost champion](../docs/04-devops/xgboost-champion.md). Logistic is the default. XGBoost remains opt-in and has a known real-data gate failure (`directional_clicks_monotonicity`: 77.5%, below 95%). When selected, the normal timer path and automated incident remediation do not support XGBoost; run it manually and review the champion before promotion.
+
 Owner: LearnGuard platform team. Last reviewed: 2026-12-04. Review every 90 days.
 
 Use this runbook to set up and operate the OCI production deployment. A failed deployment can interrupt the service; inspect the release and backup before recovery. Do not use this procedure to recreate infrastructure or rotate database credentials.

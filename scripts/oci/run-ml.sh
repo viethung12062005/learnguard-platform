@@ -4,7 +4,7 @@
 #     [--run-id ID]   (not rollback)   [--target-release-id ID] [--expected-champion ID]   (both rollback only)
 #   --expected-champion: refuse the rollback unless ID is still the champion, checked under the ML lock.
 #   --run-id: pipeline run ID for the ml-worker; a promoted release is named release-<ID>.
-#   --model-type logistic|xgboost: model new challengers are trained with. Default: LG_MODEL_TYPE in .env, else xgboost.
+#   --model-type logistic|xgboost: model new challengers are trained with. Default: LG_MODEL_TYPE in .env, else logistic.
 #   --approved-by WHO --approval-id ID: production approval, needed to promote XGBoost (not rollback; both or none).
 #   --champion-report: write the champion before the pipeline run starts, then before and after it, both read under
 #     the ML lock. No file means the worker was never started.
@@ -144,7 +144,7 @@ if [[ "${MODE}" == detect-only ]]; then
   MODEL_TYPE="" # nothing is trained
 elif [[ -z "${MODEL_TYPE}" ]]; then
   MODEL_TYPE="$(awk 'index($0, "LG_MODEL_TYPE=") == 1 { value = substr($0, 15); gsub(/[[:space:]"\047]/, "", value); print value; exit }' .env)"
-  MODEL_TYPE="${MODEL_TYPE:-xgboost}"
+  MODEL_TYPE="${MODEL_TYPE:-logistic}"
 fi
 [[ "${MODE}" == detect-only || "${MODEL_TYPE}" =~ ^(logistic|xgboost)$ ]] || fail "invalid LG_MODEL_TYPE in .env"
 [[ -z "${MODEL_TYPE}" ]] || RUN_FLAGS+=(-e "LG_MODEL_TYPE=${MODEL_TYPE}")

@@ -23,6 +23,7 @@ x-airflow-env: &airflow-env
   AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:-}
   AIRFLOW__DAG_PROCESSOR__PARSING_PROCESSES: "1"
   LG_ML_IMAGE: ${LG_ML_IMAGE:-}
+  LG_MODEL_TYPE: ${LG_MODEL_TYPE:-logistic}
   LG_DATA_ROOT: ${LG_DATA_ROOT:-/opt/learnguard/data}
   LG_ML_HOST_SCRIPTS: ${LG_DEMO_REPO:-/opt/learnguard/repo}/deploy/ml
   LG_AIRFLOW_HOST_CONFIG: ${LG_DEMO_REPO:-/opt/learnguard/repo}/airflow/config

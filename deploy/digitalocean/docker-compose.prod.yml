@@ -194,6 +194,7 @@ services:
       LEARNGUARD_DATA_DIR: /mnt/data/oulad
       LEARNGUARD_ARTIFACTS_DIR: /mnt/data/artifacts
       LEARNGUARD_CUTOFF_DAY: ${LEARNGUARD_CUTOFF_DAY:-27}
+      LG_MODEL_TYPE: ${LG_MODEL_TYPE:-logistic}
       MPLCONFIGDIR: /tmp/learnguard-matplotlib
     volumes:
       - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad:/mnt/data/oulad:rw
