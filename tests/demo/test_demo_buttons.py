@@ -5,10 +5,8 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
-import tempfile
 import time
 import unittest
-from pathlib import Path
 
 from tests.demo import test_demo_sh as base
 
@@ -101,7 +99,7 @@ class _Base(unittest.TestCase):
 
 
 class PrepareTests(_Base):
-    CASES = ["baseline", "late-labels", "bad-feed", "gate-rejection", "rollback"]
+    CASES = ("baseline", "late-labels", "bad-feed", "gate-rejection", "rollback")
 
     def test_all_pass_report_is_short_and_has_no_credentials(self) -> None:
         res = self._stubbed("prepare")

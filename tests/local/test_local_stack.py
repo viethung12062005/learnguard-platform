@@ -2,10 +2,13 @@
 
 import base64
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from typing import ClassVar
+
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL = ROOT / "scripts/local"
@@ -73,6 +76,15 @@ class ComposeOverrides(unittest.TestCase):
         self.assertGreater(len(found), 5)
         for service in found:
             self.assertIn(f"  {service}:\n    platform: linux/amd64", local, service)
+
+    def test_sql_alchemy_conn_cmd_has_no_trailing_newline(self):
+        # Airflow 3.4.0 does not strip *_CMD output, so a newline would become part of the database name.
+        compose = yaml.safe_load(text("deploy/digitalocean/docker-compose.demo-airflow.yml"))
+        cmd = compose["x-airflow-env"]["AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD"]
+        cmd = cmd.replace("python ", sys.executable + " ", 1)
+        res = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True,
+                             env={"LG_AIRFLOW_DB_PASSWORD": "p@ss"})
+        self.assertEqual(res.stdout, "postgresql+psycopg://airflow:p%40ss@airflow-db:5432/airflow")
 
     def test_every_named_volume_is_renamed(self):
         local = text("scripts/local/compose/local.prod.yml") + text("scripts/local/compose/local.overlay.yml")

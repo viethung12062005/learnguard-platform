@@ -15,7 +15,7 @@ x-airflow-env: &airflow-env
   AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/airflow/execution/
   AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: >-
     python -c "import os; from urllib.parse import quote;
-    print('postgresql+psycopg://airflow:' + quote(os.environ['LG_AIRFLOW_DB_PASSWORD'], safe='') + '@airflow-db:5432/airflow')"
+    print('postgresql+psycopg://airflow:' + quote(os.environ['LG_AIRFLOW_DB_PASSWORD'], safe='') + '@airflow-db:5432/airflow', end='')"
   LG_AIRFLOW_DB_PASSWORD: ${AIRFLOW_DB_PASSWORD:-}
   AIRFLOW__API__BASE_URL: ${AIRFLOW_BASE_URL:-/airflow}
   AIRFLOW__API__WORKERS: "1"

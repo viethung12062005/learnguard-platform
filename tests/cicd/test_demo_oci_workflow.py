@@ -53,7 +53,7 @@ class DemoWorkflowTests(unittest.TestCase):
             STUB_TIMEOUT=str(root / "timeout"), STUB_OUTPUT=str(root / "output"), STUB_RC=str(rc),
         )
         script = WORKFLOW["jobs"]["demo"]["steps"][-1]["run"]
-        res = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True)
+        res = subprocess.run(["bash", "-c", script], cwd=root, env=env, capture_output=True, text=True, check=False)
         read = lambda name: (root / name).read_text() if (root / name).exists() else ""
         return res, read("command"), read("timeout"), read("summary")
 
