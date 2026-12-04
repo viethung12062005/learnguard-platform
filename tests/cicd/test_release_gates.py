@@ -31,6 +31,7 @@ esac
 
 OLD = "ghcr.io/o/x@sha256:" + "a" * 64
 NEW = "ghcr.io/o/x@sha256:" + "b" * 64
+JWT = "unit-test-only-" + "j" * 32
 
 
 def executable(path: Path, text: str) -> None:
@@ -56,7 +57,8 @@ class DeployScriptTest(unittest.TestCase):
         (self.compose / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
         self.env_file = self.compose / ".env"
         self.env_file.write_text(
-            f"LG_API_IMAGE={OLD}\nLG_FE_IMAGE={OLD}\nLG_ML_IMAGE={OLD}\n", encoding="utf-8")
+            f"LG_API_IMAGE={OLD}\nLG_FE_IMAGE={OLD}\nLG_ML_IMAGE={OLD}\nJWT_SECRET={JWT}\n",
+            encoding="utf-8")
         self.last_good = self.compose / "last_good_release.env"
 
     def run_deploy(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -85,6 +87,24 @@ class DeployScriptTest(unittest.TestCase):
                 self.assertIn("Pre-deploy backup failed", result.stdout)
                 self.assertNotIn("db-migrate", self.calls())
                 self.assertNotIn(NEW, self.env_file.read_text(encoding="utf-8"))
+
+    def test_unusable_backend_auth_aborts_before_any_change(self) -> None:
+        base = self.env_file.read_text(encoding="utf-8").replace(f"JWT_SECRET={JWT}\n", "")
+        short = "unit-test-short"
+        for extra, expected in (
+            ("", "JWT_SECRET"),
+            (f"JWT_SECRET={short}\n", "JWT_SECRET"),
+            (f"JWT_SECRET='{short}{' ' * 40}'\n", "JWT_SECRET"),
+            (f"JWT_SECRET={JWT}\nAUTH_REQUIRED=false\n", "AUTH_REQUIRED"),
+        ):
+            with self.subTest(extra=extra):
+                self.env_file.write_text(base + extra, encoding="utf-8")
+                result = self.run_deploy()
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"ERROR: {expected}", result.stdout)
+                self.assertNotIn(short, result.stdout + result.stderr)
+                self.assertNotIn(JWT, result.stdout + result.stderr)
+                self.assertFalse((self.tmp / "calls.log").exists())
 
     def test_first_install_with_empty_database_continues(self) -> None:
         result = self.run_deploy(STUB_BACKUP_RC="1", STUB_ROWS="0")
@@ -205,7 +225,8 @@ class RunDeployRestoreTest(unittest.TestCase):
 
     def write_env(self, image: str, tls: str) -> None:
         self.env_file.write_text(
-            f"LG_API_IMAGE={image}\nLG_FE_IMAGE={image}\nLG_ML_IMAGE={image}\nENABLE_TLS={tls}\n",
+            f"LG_API_IMAGE={image}\nLG_FE_IMAGE={image}\nLG_ML_IMAGE={image}\nENABLE_TLS={tls}\n"
+            f"JWT_SECRET={JWT}\n",
             encoding="utf-8")
 
     def run_deploy(self, **env: str) -> subprocess.CompletedProcess[str]:

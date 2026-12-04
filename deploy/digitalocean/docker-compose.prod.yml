@@ -79,6 +79,8 @@ services:
     environment:
       DATABASE_URL: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
       LEARNGUARD_PG_DSN: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
+      # Makes the backend refuse to start with AUTH_REQUIRED=false.
+      APP_ENV: production
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}

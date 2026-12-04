@@ -153,6 +153,23 @@ check_env_placeholders() {
   fi
 }
 
+# The API refuses to start on these (APP_ENV=production). Check the effective values, never print them.
+check_backend_auth() {
+  local secret="${JWT_SECRET:-}" auth="${AUTH_REQUIRED:-true}"
+  secret="${secret#"${secret%%[![:space:]]*}"}"
+  secret="${secret%"${secret##*[![:space:]]}"}"
+  if (( ${#secret} < 32 )); then
+    log "ERROR: JWT_SECRET is missing or shorter than 32 characters in ${ENV_FILE}."
+    log "ERROR: Fix on the VM: openssl rand -hex 32 | ${PLATFORM_ROOT}/scripts/oci/set-secret.sh JWT_SECRET"
+    exit 1
+  fi
+  auth="${auth//[[:space:]]/}"
+  if [[ "${auth,,}" != "true" ]]; then
+    log "ERROR: AUTH_REQUIRED must be true in production; remove the override from ${ENV_FILE}."
+    exit 1
+  fi
+}
+
 # Fail-fast guard before touching the running stack (skipped only in --dry-run)
 if [[ "${DRY_RUN}" == "false" ]]; then
   if is_placeholder_digest "${TARGET_API_IMAGE}" || is_placeholder_digest "${TARGET_FE_IMAGE}" || is_placeholder_digest "${TARGET_ML_IMAGE}"; then
@@ -160,6 +177,7 @@ if [[ "${DRY_RUN}" == "false" ]]; then
     exit 1
   fi
   check_env_placeholders "${ENV_FILE}"
+  check_backend_auth
 else
   log "[DRY-RUN] Skipping fail-fast placeholder guard for target digests and ${ENV_FILE}."
 fi

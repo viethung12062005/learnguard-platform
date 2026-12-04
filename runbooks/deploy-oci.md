@@ -84,7 +84,7 @@ The temporary nginx Basic Auth realm that protected the site before the backend 
 
 ## Application accounts (advisor and admin)
 
-Nothing is set by hand. On every deploy `bootstrap-app.sh --phase env` generates `JWT_SECRET` (first `.env` only, via `init-prod-secrets.sh`) and a random password for `advisor@learnguard.vn` and `admin@learnguard.vn` (override the emails with `SEED_ADVISOR_EMAIL` / `SEED_ADMIN_EMAIL` in `.env`). It keeps the passwords in `.env` and in `/opt/learnguard/deploy/digitalocean/.app-accounts` (0600, one `email:password` per line), and `run-deploy.sh` then runs the idempotent `seed-users` job; accounts that already exist are skipped. Values are never printed to the deploy log, which OCI Run Command stores.
+Nothing is set by hand. On every deploy `bootstrap-app.sh --phase env` generates `JWT_SECRET` if it is missing (see below) and a random password for `advisor@learnguard.vn` and `admin@learnguard.vn` (override the emails with `SEED_ADVISOR_EMAIL` / `SEED_ADMIN_EMAIL` in `.env`). It keeps the passwords in `.env` and in `/opt/learnguard/deploy/digitalocean/.app-accounts` (0600, one `email:password` per line), and `run-deploy.sh` then runs the idempotent `seed-users` job; accounts that already exist are skipped. Values are never printed to the deploy log, which OCI Run Command stores.
 
 Read them once over SSH as `lgops`, keep them in a password manager, and do not paste them into chat, issues or CI logs:
 
@@ -93,6 +93,27 @@ sudo -u lgops cat /opt/learnguard/deploy/digitalocean/.app-accounts
 ```
 
 To rotate a password, set the new value with `scripts/oci/set-secret.sh SEED_ADMIN_PASSWORD` (same for advisor), set `SEED_FORCE=true`, run `docker compose --profile ops run --rm seed-users`, set `SEED_FORCE=false`, and update the matching line in `.app-accounts`. The deploy fails if `seed-users` fails, so merge the backend pin that contains `learnguard_backend.seed_users` before this change reaches a release.
+
+## Backend authentication settings
+
+The API container runs with `APP_ENV=production` and refuses to start when `JWT_SECRET` is shorter than 32 characters or `AUTH_REQUIRED=false`. `/health` and `/metrics` need no token in backend revisions that expose both; nginx does not publish `/metrics`.
+
+- A missing or placeholder `JWT_SECRET` is generated on the VM by `bootstrap-app.sh --phase env`. An existing value is never rotated.
+- A value shorter than 32 characters stops the deploy in the `env` phase. `deploy-do.sh` repeats the check, and also rejects `AUTH_REQUIRED` other than `true`, before the backup or any container change.
+
+To replace a short secret or rotate it, run on the VM as `lgops` (the value is generated there, so the command is safe to appear in OCI Run Command text):
+
+```bash
+openssl rand -hex 32 | /opt/learnguard/scripts/oci/set-secret.sh JWT_SECRET
+```
+
+Expected: no output, exit zero. Then rerun the deployment so the API container is recreated. All users must sign in again. If the deploy reports `AUTH_REQUIRED`, run `echo true | /opt/learnguard/scripts/oci/set-secret.sh AUTH_REQUIRED`. Verify with `curl -s -o /dev/null -w '%{http_code}\n' https://161-118-219-146.sslip.io/api/predictions`; expected: `401`. To undo a rotation, restore `JWT_SECRET` from the `.env` backup kept with the database backup through an interactive VM session, never through Run Command text.
+
+Token lifetime is `JWT_EXPIRE_MINUTES` (platform default 480; set it in `.env` to change it).
+
+### UI-triggered evaluation runs
+
+Keep `ML_REPO_DIR` unset, which disables `POST /evaluations/run`. Newer backend revisions pass `--evaluations-dir` to `learnguard evaluate all`, and ML pin `72c96cd` does not accept that option. Enable it only together with an ML pin that does, and a writable evaluations mount.
 
 ## Automatic CI/CD from upstream pushes
 

@@ -7,7 +7,8 @@
 #
 # Phases:
 #   env  Create .env from the template ONLY if absent (secrets via init-prod-secrets.sh,
-#        never rotated on an existing DB volume), generate missing MLOps/demo secrets. Then enforce:
+#        never rotated on an existing DB volume), generate a missing JWT_SECRET (fail if it is
+#        under 32 characters), generate missing MLOps/demo secrets. Then enforce:
 #          CORS_ORIGINS=https://<host>   SERVER_NAME=<host>
 #          LLM_FALLBACK_MODEL=  LLM_FALLBACK_API_BASE=   (Ollama fallback disabled)
 #          LLM_API_KEY: kept if already set; a REPLACE_WITH_* placeholder is blanked so the
@@ -42,7 +43,7 @@ PHASE=""; HOST=""; STAGING=false; DRY_RUN=false
 
 log() { printf '[bootstrap-app] %s - %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { log "ERROR: $*" >&2; exit 1; }
-usage() { sed -n '2,29p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,30p'"${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 SUDO=()
 if [[ "${EUID}" -ne 0 ]]; then SUDO=(sudo); fi
@@ -105,6 +106,27 @@ ensure_secret() {
     set_kv "${key}" "${val}" "${credentials}"
   fi
   set_kv "${key}" "${val}" "${ENV_FILE}"
+}
+
+# The backend refuses to start with a JWT_SECRET under 32 characters. Generate a missing one on the
+# VM; never rotate or print an existing one.
+ensure_jwt_secret() {
+  local value
+  value="$(get_kv JWT_SECRET "${ENV_FILE}")"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [[ "${value}" == \"*\" || "${value}" == \'*\' ]]; then
+    value="${value:1:${#value}-2}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+  fi
+  if [[ -z "${value}" || "${value}" == *REPLACE_WITH_* ]]; then
+    value="$(openssl rand -hex 32)"
+    set_kv JWT_SECRET "${value}" "${ENV_FILE}"
+    log "Generated JWT_SECRET (stored in .env, value redacted)."
+  elif (( ${#value} < 32 )); then
+    die "JWT_SECRET is shorter than 32 characters. Replace it on the VM: openssl rand -hex 32 | ${LG_BASE}/scripts/oci/set-secret.sh JWT_SECRET"
+  fi
 }
 
 # --- phase: env --------------------------------------------------------------
@@ -231,6 +253,7 @@ phase_env() {
     return 0
   fi
   chmod 0600 "${ENV_FILE}"
+  ensure_jwt_secret
 
   set_kv CORS_ORIGINS "https://${HOST}" "${ENV_FILE}"
   set_kv SERVER_NAME "${HOST}" "${ENV_FILE}"

@@ -21,8 +21,14 @@ ENV PATH="/opt/venv/bin:${PATH}"
 COPY pyproject.toml ./
 COPY src ./src
 
+# The brief prompt is read from services/*.md next to the installed module; copy it explicitly because
+# not every pinned backend revision declares it as package data.
 RUN pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel>=0.46.2" && \
-    pip install --no-cache-dir . alembic
+    pip install --no-cache-dir . alembic && \
+    pkg="$(python -I -c 'import pathlib, learnguard_backend; print(pathlib.Path(learnguard_backend.__file__).parent)')" && \
+    mkdir -p "$pkg/services" && \
+    cp src/learnguard_backend/services/*.md "$pkg/services/" && \
+    test -s "$pkg/services/advisor_guidelines.md"
 
 # ---------------------------------------------------------------------------
 # Stage 2: Minimal non-root runtime image

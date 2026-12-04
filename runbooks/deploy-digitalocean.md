@@ -96,6 +96,8 @@ Sau khi chạy xong:
    ```
 3. Sao chép nội dung private key `~/.ssh/id_learnguard_ci` vào GitHub Environment Secret `DO_SSH_KEY`, sau đó xóa bản private key tạm nếu không lưu trên VM (`rm -f ~/.ssh/id_learnguard_ci`).
 
+`deploy-do.sh` stops before the backup or any container change when `JWT_SECRET` is shorter than 32 characters or `AUTH_REQUIRED` is not `true`; the production API refuses to start with either. To fix a short secret, leave the line as `JWT_SECRET=` in `.env` and rerun `./scripts/do/init-prod-secrets.sh --env-file /opt/learnguard/deploy/digitalocean/.env`, which generates a random value without printing it and preserves the other secrets. Then rerun the deployment; all users must sign in again.
+
 ### 3.2. Cấu hình GitHub Environment Secrets (`production`)
 
 Trên GitHub repository `learnguard-platform`, vào **Settings → Environments → `production`** và khai báo các Secrets khớp với `.github/workflows/cd-digitalocean-prod.yml`:
