@@ -30,6 +30,13 @@ scrape_configs:
         regex: '/(lg-.+)'
         target_label: name
 
+  # Backend metrics arrive with upstream BE-09. Until the pinned API image serves /metrics this
+  # target reads down; no alert rule may key on up{job="api"} before the pin includes it.
+  - job_name: api
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["api:8000"]
+
   - job_name: ml-exporter
     static_configs:
       - targets: ["ml-exporter:9108"]

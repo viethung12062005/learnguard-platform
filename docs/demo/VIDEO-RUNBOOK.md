@@ -2,6 +2,8 @@
 
 Tài liệu này hướng dẫn quay video trình diễn **tối đa 8 phút** trên hệ thống LearnGuard đang chạy thật tại `https://161-118-219-146.sslip.io` (không dùng slide). Kịch bản đáp ứng đủ 5 yêu cầu môn học: **Giới thiệu sản phẩm**, **Luồng sử dụng bình thường**, **AI bất định / lỗi**, **Lỗi hệ thống / phục hồi**, và **Điểm nổi bật & giới hạn**.
 
+English run sheet for the self-checking `demo.sh run <case>` cases and what to pre-start: [VIDEO-RUN-SHEET.md](VIDEO-RUN-SHEET.md).
+
 Tài liệu liên quan: [MLOPS-ENABLE.md](MLOPS-ENABLE.md) (vận hành thường trực always-on), [COVERAGE.md](COVERAGE.md) (ma trận kiểm chứng), [ARCHITECTURE.md](ARCHITECTURE.md) (sơ đồ kiến trúc), [CHEATSHEET.md](CHEATSHEET.md) (hỏi đáp), [DEMO-GUIDE.md](DEMO-GUIDE.md) (phiên bản dài 18 phút chuyên sâu Data Engineering/MLOps), [runbook OCI](../../runbooks/deploy-oci.md).
 
 ---

@@ -180,6 +180,8 @@ class DriftMonitor:
         current_snapshot_path: Path | str,
         baseline_snapshot_path: Path | str,
         run_id: str = "drift-check",
+        *,
+        labels_pending: bool = False,
     ) -> DriftReport:
         run_id = _validate_run_id(run_id)
         cur_path = Path(current_snapshot_path)
@@ -210,6 +212,10 @@ class DriftMonitor:
                 schema_errors.append("label_out_of_domain")
             if cur_df["label"].isna().any() or len(non_null_labels) == 0:
                 # ASM-03: Delayed ground truth at week-4 cutoff before end-of-semester final_result
+                ground_truth_available = False
+
+            if labels_pending:
+                # The cohort's outcomes are not verified yet, whatever the files hold.
                 ground_truth_available = False
 
             if not cur_df["split"].isin(VALID_SPLITS).all():

@@ -36,8 +36,8 @@ Implements ADR-0010 and CMU MLIP Lecture 4-6:
          report, and returns exit code 1.
        * If all 3 gates pass:
          **PROMOTES Challenger**, packages immutable `model-release.v1` directory,
-         atomically updates `active_release.json` (preserving `previous_release` for
-         instant rollback), and scores M5 with the new validation Top-20% threshold!
+         scores M5 with the new validation Top-20% threshold, and only then atomically
+         updates `active_release.json` (preserving `previous_release` for instant rollback).
   4. Supports `--mode rollback` (with `--target-release-id` / `--rollback-release`):
      Verifies target release integrity, atomically rolls back `active_release.json`,
      and scores M5 with the restored Champion release.
@@ -204,6 +204,7 @@ _RUN_OUTCOMES = {
     "DETECT_ONLY_COMPLETED": "detect_only",
     "SCORED_WITH_CHAMPION": "skipped",
     "ROLLED_BACK_RELEASE": "skipped",
+    "ROLLBACK_ALREADY_APPLIED": "skipped",
     "REJECT_CHALLENGER_KEEP_CHAMPION": "rejected",
     "BOOTSTRAPPED_CHAMPION": "retrained",
     "PROMOTE_CHALLENGER": "retrained",
@@ -773,6 +774,23 @@ def rollback_active_release(
         )
 
     current_rel = pointer.get("current_release") or {}
+    # A retried rollback must not swap the champions back. Without a target, a champion
+    # that is itself the result of a rollback counts as done.
+    already_applied = (
+        current_rel.get("release_id") == target_release_id
+        if target_release_id
+        else bool(current_rel.get("rolled_back_from"))
+    )
+    if already_applied:
+        return 0, PipelineExecutionReport(
+            status="ok",
+            run_id=run_id,
+            mode="rollback",
+            outcome="ROLLBACK_ALREADY_APPLIED",
+            active_release_id=str(current_rel.get("release_id", "")),
+            previous_release_id=current_rel.get("rolled_back_from"),
+            details=f"Champion {current_rel.get('release_id')} is already active; nothing changed.",
+        )
     prev_rel = pointer.get("previous_release")
     history: list[dict[str, Any]] = (
         list(pointer["history"]) if isinstance(pointer.get("history"), list) else []
@@ -832,21 +850,22 @@ def rollback_active_release(
     resolved_target["rolled_back_at"] = datetime.now(UTC).isoformat()
     resolved_target["rolled_back_from"] = current_rel.get("release_id")
 
+    # Score with the target first; the pointer moves only if that succeeds.
+    batch_output = artifacts / "prediction-batches" / run_id / PREDICTIONS_FILENAME
+    scoring_rep = _score_snapshot_with_champion_release(
+        target_snap, resolved_target, batch_output, run_id=run_id
+    )
+    scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
+
     update_active_release_pointer(artifacts, resolved_target)
 
-    # Restore canonical snapshot and run M5 batch scoring with the rolled-back Champion
+    # Restore the canonical snapshot of the rolled-back Champion
     canonical_snapshot_dir = artifacts / "feature_snapshot_m2"
     canonical_snapshot_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(target_snap, canonical_snapshot_dir / "snapshot.parquet")
     target_ledger = target_snap.parent / f"{target_snap.stem}.ledger.json"
     if target_ledger.is_file():
         shutil.copy2(target_ledger, canonical_snapshot_dir / "snapshot.ledger.json")
-
-    batch_output = artifacts / "prediction-batches" / run_id / PREDICTIONS_FILENAME
-    scoring_rep = _score_snapshot_with_champion_release(
-        target_snap, resolved_target, batch_output, run_id=run_id
-    )
-    scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
 
     _log(
         f"Rolled back active release from {current_rel.get('release_id')} -> "
@@ -885,6 +904,7 @@ def run_continual_pipeline(
     cutoff_day: int = CUTOFF_DAY,
     pg_dsn: str | None = None,
     target_release_id: str | None = None,
+    labels_pending: bool = False,
 ) -> tuple[int, PipelineExecutionReport]:
     """Execute the end-to-end M1->M2->M3->Drift->(M4->Gates->Release)->M5 continual learning workflow."""
     normalized_mode = "force-retrain" if mode == "force_retrain" else mode
@@ -902,7 +922,7 @@ def run_continual_pipeline(
             run_id = run_id or started_at.strftime("run-%Y%m%dT%H%M%SZ")
             exit_code, report = _run_continual_pipeline(
                 data_dir, artifacts, normalized_mode, baseline_snapshot_path, run_id,
-                min_roc_auc, cutoff_day, pg_dsn, emitted,
+                min_roc_auc, cutoff_day, pg_dsn, labels_pending, emitted,
             )
         return exit_code, report
     finally:
@@ -924,11 +944,18 @@ def run_continual_pipeline(
                 "champion_version": None,
                 "challenger_version": emitted.challenger_version,
                 "mlflow_run_id": None,
+                "labels": "pending" if labels_pending else "available",
+                # Lineage back to the replayed cohort; set by the orchestrator or the seed run.
+                "replay_run_id": os.environ.get("LG_REPLAY_RUN_ID") or None,
+                "data_source": os.environ.get("LG_DATA_SOURCE") or None,
             }
             pointer = load_active_release_pointer(artifacts) or {}
             current_release = pointer.get("current_release")
             if isinstance(current_release, dict):
                 record["champion_version"] = current_release.get("model_version")
+                if normalized_mode == "rollback":
+                    record["champion_release_id"] = current_release.get("release_id")
+                    record["rolled_back_from"] = current_release.get("rolled_back_from")
             if os.environ.get("MLFLOW_TRACKING_URI"):
                 record["mlflow_run_id"] = _publish_run_tracking(
                     artifacts, record, report, emitted, min_roc_auc, cutoff_day,
@@ -961,6 +988,9 @@ def _publish_run_tracking(
     return publish_tracking({
         "record": record,
         "params": {
+            **{key: record.get(key) for key in (
+                "champion_release_id", "rolled_back_from", "labels", "replay_run_id", "data_source",
+            )},
             "cutoff_day": cutoff_day,
             "snapshot_version": report.snapshot_version if report else emitted.snapshot_version,
             "split_definition": json.dumps(SPLIT_RULES, sort_keys=True),
@@ -975,7 +1005,10 @@ def _publish_run_tracking(
         },
         "tags": {
             key: os.environ[env]
-            for key, env in (("git_sha", "LG_GIT_SHA"), ("image_digest", "LG_ML_IMAGE"))
+            for key, env in (
+                ("git_sha", "LG_GIT_SHA"), ("image_digest", "LG_ML_IMAGE"),
+                ("replay_run_id", "LG_REPLAY_RUN_ID"), ("data_source", "LG_DATA_SOURCE"),
+            )
             if os.environ.get(env)
         },
         "artifact_paths": [str(path) for path in paths if path.is_file()],
@@ -995,6 +1028,7 @@ def _run_continual_pipeline(
     min_roc_auc: float,
     cutoff_day: int,
     pg_dsn: str | None,
+    labels_pending: bool,
     emitted: _RunArtifacts,
 ) -> tuple[int, PipelineExecutionReport]:
     data_dir = Path(data_dir)
@@ -1070,7 +1104,8 @@ def _run_continual_pipeline(
     if resolved_baseline is not None:
         drift_monitor = DriftMonitor()
         drift_report = drift_monitor.evaluate(
-            snap.snapshot_path, resolved_baseline, run_id=run_id
+            snap.snapshot_path, resolved_baseline, run_id=run_id,
+            labels_pending=labels_pending,
         )
         emitted.drift_report = drift_report
         drift_report_dir = publish_drift_report(artifacts, drift_report)
@@ -1131,8 +1166,20 @@ def _run_continual_pipeline(
             details="Drift detection completed in detect-only mode.",
         )
 
-    # Determine whether to score directly with Champion or train/evaluate a Challenger
-    should_retrain = (
+    if labels_pending and champion_release is None:
+        return 1, PipelineExecutionReport(
+            status="failed",
+            run_id=run_id,
+            mode=normalized_mode,
+            outcome="NO_CHAMPION_AWAITING_LABELS",
+            snapshot_path=str(snap.snapshot_path),
+            snapshot_version=snap.snapshot_version,
+            details="Cannot train the first champion before labels are verified.",
+        )
+
+    # Determine whether to score directly with Champion or train/evaluate a Challenger.
+    # Without verified labels nothing is trained, not even on request.
+    should_retrain = not labels_pending and (
         champion_release is None
         or normalized_mode == "force-retrain"
         or (
@@ -1325,7 +1372,7 @@ def _run_continual_pipeline(
             details=f"Challenger rejected due to gate failure in: {', '.join(failed_gates)}",
         )
 
-    # Step 7: All 3 Gates Passed -> Package Immutable Model Release & Atomically Promote
+    # Step 7: All 3 Gates Passed -> Package Immutable Model Release
     release_id = f"release-{run_id}"
     release_entry = package_verified_model_release(
         snap.snapshot_path,
@@ -1334,18 +1381,8 @@ def _run_continual_pipeline(
         artifacts,
         release_id=release_id,
     )
-    update_active_release_pointer(artifacts, release_entry)
-    emitted.promoted = True
-    updated_pointer = load_active_release_pointer(artifacts) or {}
 
-    # Update canonical feature_snapshot_m2 copy for downstream consumers
-    canonical_snapshot_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(snap.snapshot_path, canonical_snapshot_dir / "snapshot.parquet")
-    shutil.copy2(
-        snap.ledger_path, canonical_snapshot_dir / "snapshot.ledger.json"
-    )
-
-    # Step 8: M5 Batch Scoring with the promoted release's locked Top-20% threshold
+    # Step 8: M5 Batch Scoring with the new release's locked Top-20% threshold
     batch_output = (
         artifacts / "prediction-batches" / run_id / PREDICTIONS_FILENAME
     )
@@ -1358,6 +1395,18 @@ def _run_continual_pipeline(
         run_id=run_id,
     )
     scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
+
+    # Step 9: Promote only after scoring succeeded; a failure above keeps the incumbent.
+    update_active_release_pointer(artifacts, release_entry)
+    emitted.promoted = True
+    updated_pointer = load_active_release_pointer(artifacts) or {}
+
+    # Update canonical feature_snapshot_m2 copy for downstream consumers
+    canonical_snapshot_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(snap.snapshot_path, canonical_snapshot_dir / "snapshot.parquet")
+    shutil.copy2(
+        snap.ledger_path, canonical_snapshot_dir / "snapshot.ledger.json"
+    )
 
     outcome = "BOOTSTRAPPED_CHAMPION" if is_cold_start else "PROMOTE_CHALLENGER"
     _log(
@@ -1544,6 +1593,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Target release ID when running --mode rollback (defaults to previous_release)",
     )
     parser.add_argument(
+        "--labels-pending",
+        action="store_true",
+        default=os.environ.get("LEARNGUARD_LABELS") == "pending",
+        help="Outcomes are not verified yet: detect drift and score, but never train",
+    )
+    parser.add_argument(
         "--pg-dsn",
         type=str,
         default=None,
@@ -1575,6 +1630,7 @@ def main(argv: list[str] | None = None) -> int:
         cutoff_day=args.cutoff_day,
         pg_dsn=args.pg_dsn,
         target_release_id=args.target_release_id,
+        labels_pending=args.labels_pending,
     )
     print(json.dumps(asdict(report), indent=2, default=str))
     return exit_code

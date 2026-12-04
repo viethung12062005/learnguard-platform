@@ -1,0 +1,116 @@
+"""The champion pointer may only move after the new champion has scored successfully."""
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+ML_DEPENDENCIES = {"joblib", "numpy", "pandas", "sklearn", "learnguard", "shap"}
+
+
+class PromotionPointerTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            from deploy.ml import retrain_pipeline
+            from deploy.ml.data_simulator import generate_oulad_dataset
+        except ModuleNotFoundError as exc:
+            if exc.name not in ML_DEPENDENCIES:
+                raise
+            raise unittest.SkipTest("Requires the ML dependencies installed by CI Platform") from exc
+        cls.pipeline = retrain_pipeline
+        environment = patch.dict(os.environ, {"MLFLOW_TRACKING_URI": "", "LEARNGUARD_PG_DSN": ""})
+        environment.start()
+        cls.addClassCleanup(environment.stop)
+        temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        cls.data = root / "data"
+        generate_oulad_dataset(cls.data, "baseline_no_drift", seed=42)
+        cls.artifacts = root / "artifacts"
+        assert cls.run_pipeline("champion-one")[0] == 0
+        assert cls.run_pipeline("champion-two", mode="force-retrain")[0] == 0
+
+    @classmethod
+    def run_pipeline(cls, run_id, *, artifacts=None, **kwargs):
+        return cls.pipeline.run_continual_pipeline(
+            cls.data, artifacts or cls.artifacts, run_id=run_id, **kwargs,
+        )
+
+    def pointer(self):
+        return self.pipeline.get_active_release_pointer_path(self.artifacts).read_bytes()
+
+    def canonical_snapshot(self):
+        return (self.artifacts / "feature_snapshot_m2" / "snapshot.ledger.json").read_bytes()
+
+    def test_failed_scoring_of_a_challenger_keeps_the_champion(self):
+        before = self.pointer(), self.canonical_snapshot()
+        with (
+            patch.object(self.pipeline, "score_snapshot", side_effect=RuntimeError("scoring broke")),
+            self.assertRaisesRegex(RuntimeError, "scoring broke"),
+        ):
+            self.run_pipeline("scoring-fails", mode="force-retrain")
+        self.assertEqual((self.pointer(), self.canonical_snapshot()), before)
+
+    def test_failed_database_write_of_a_challenger_keeps_the_champion(self):
+        before = self.pointer()
+        with (
+            patch.object(self.pipeline, "_maybe_write_to_database", side_effect=OSError("db down")),
+            self.assertRaisesRegex(OSError, "db down"),
+        ):
+            self.run_pipeline("database-fails", mode="force-retrain")
+        self.assertEqual(self.pointer(), before)
+
+    def test_failed_bootstrap_scoring_publishes_no_champion(self):
+        with tempfile.TemporaryDirectory() as empty:
+            with (
+                patch.object(self.pipeline, "score_snapshot", side_effect=RuntimeError("scoring broke")),
+                self.assertRaises(RuntimeError),
+            ):
+                self.run_pipeline("bootstrap-fails", artifacts=Path(empty))
+            self.assertIsNone(self.pipeline.load_active_release_pointer(empty))
+
+    def test_failed_scoring_during_rollback_keeps_the_current_champion(self):
+        before = self.pointer()
+        with (
+            patch.object(
+                self.pipeline, "_score_snapshot_with_champion_release",
+                side_effect=RuntimeError("scoring broke"),
+            ),
+            self.assertRaisesRegex(RuntimeError, "scoring broke"),
+        ):
+            self.run_pipeline("rollback-fails", mode="rollback")
+        self.assertEqual(self.pointer(), before)
+
+    def test_rollback_restores_the_previous_champion_once_and_records_lineage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            artifacts = Path(temporary) / "artifacts"
+            self.assertEqual(self.run_pipeline("first", artifacts=artifacts)[0], 0)
+            self.assertEqual(self.run_pipeline("second", artifacts=artifacts, mode="force-retrain")[0], 0)
+
+            code, report = self.run_pipeline("undo", artifacts=artifacts, mode="rollback")
+            self.assertEqual((code, report.outcome), (0, "ROLLED_BACK_RELEASE"), report.details)
+            self.assertEqual(report.active_release_id, "release-first")
+            record = json.loads((artifacts / "pipeline-runs" / "last_run.json").read_text())
+            self.assertEqual(record["champion_release_id"], "release-first")
+            self.assertEqual(record["rolled_back_from"], "release-second")
+            pointer = self.pipeline.get_active_release_pointer_path(artifacts)
+            rolled_back = pointer.read_bytes()
+
+            for run_id, target in (("again", None), ("named", "release-first")):
+                with self.subTest(target=target):
+                    code, report = self.run_pipeline(
+                        run_id, artifacts=artifacts, mode="rollback", target_release_id=target,
+                    )
+                    self.assertEqual((code, report.outcome), (0, "ROLLBACK_ALREADY_APPLIED"))
+                    self.assertEqual(report.active_release_id, "release-first")
+                    self.assertEqual(pointer.read_bytes(), rolled_back)
+
+
+if __name__ == "__main__":
+    unittest.main()
