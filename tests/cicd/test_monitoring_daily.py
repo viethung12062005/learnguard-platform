@@ -303,6 +303,9 @@ def test_llm_preflight_only_flags_a_role_that_cannot_read(tmp_path: Path, cause:
     body = SCRIPT.read_text().split('python -c "\n', 1)[1].split('\n" >/dev/null', 1)[0]
     package = tmp_path / "learnguard" / "evaluation"
     package.mkdir(parents=True)
+    # Regular packages, so an installed learnguard cannot shadow the fake one.
+    (package.parent / "__init__.py").touch()
+    (package / "__init__.py").touch()
     # Same shape as the real reader: the database error is the cause of a generic ValueError.
     (package / "llm_gate.py").write_text(f"""
 class LlmStoreReader:
