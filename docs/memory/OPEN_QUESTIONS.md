@@ -1,6 +1,6 @@
 # OPEN_QUESTIONS — Câu hỏi Mở & Ràng buộc Vận hành (Dual-Cloud)
 
-> **Cập nhật:** 2026-11-23 | **Phạm vi:** Dual-Cloud Portable (**Option A: Azure PaaS** & **Option B: DigitalOcean VM**) + Baseline App Hardening.
+> **Cập nhật:** 2026-12-08 (live track: OCI) | **Phạm vi:** Dual-Cloud Portable (**Option A: Azure PaaS** & **Option B: DigitalOcean VM**) + Baseline App Hardening.
 > **Quy tắc:** Không tự ý đoán IP/giá/secret; tuyệt đối không ghi giá trị secret thật vào file này.
 
 ---
@@ -33,17 +33,17 @@
 
 | ID | Vấn đề Cần Chốt / Thực thi | Hiện trạng Đã Kiểm chứng | Owner |
 |---|---|---|---|
-| **Q-AUTH** 🔴 | Hoàn thiện M6 JWT Auth & RBAC (`BE-08`, `BE-09`, `BE-10`, `FE-09`) trước khi mở public prod | `BE-MLOPS/api/auth.py` vẫn `NotImplementedError`; các endpoint write dùng `system@learnguard.local`. Chặn mở public Internet trên cả 2 cloud nếu chưa đóng. | `SWE1` + `SWE2` |
-| **Q-OVERSIGHT** 🔴 | Đóng kín vòng lặp Human Oversight `FR-07` (`G-26`, `G-27`, `G-28`) | Cần: (1) thêm `feedback` vào `BriefDecisionRequestBody`, (2) thêm `GET /predictions/{m}/{p}/{s}/brief`, (3) gắn nút Accept/Reject + ô feedback trong `StudentDetailPage.tsx`. | `SWE1` + `SWE2` |
-| **Q-OBS** 🟠 | Bổ sung `observability.py` & endpoint `/metrics` (`BE-11`, `FE-10`) | `BE-MLOPS/observability.py` hiện vẫn `NotImplementedError`; cần xuất latency p50/p95 và LLM cost/failover cho Prometheus. | `SWE1` + `SWE2` |
-| **Q-APP-PARITY** 🟡 | Các gap chất lượng dữ liệu/AI trong code baseline (`G-29`..`G-33`) | `AdvisorDashboardPage.tsx` mới hardcode 5/7 modules & 3/4 presentations; `briefs.py` chưa nạp `advisor_guidelines.md`; `ml_gate.py` mới kiểm tra fairness trên `gender`; `llm_judge.py` chưa calibrate (`AI-06`) & thiếu Product Value study (`AI-07`). | `SWE2` + `AIE` |
+| **Q-AUTH** 🟡 | Chốt cách đặt RBAC của `BE-09`: middleware hiện có hay dependency `require_advisor`/`require_admin` như DoneWhen? | Đã có `POST /auth/login`, `GET /auth/me` (`BE-MLOPS` `api/app.py:611,618` tại `e8e8cdd`), RBAC middleware (`api/auth.py:33,338`) và principal thật (`app.py:623`). Test chưa chạy lại. | `SWE1` |
+| **Q-OVERSIGHT** 🟡 | Phần còn lại của Human Oversight `FR-07` | `feedback` (`app.py:244`), `GET .../brief` (`app.py:1014`) và nút Accept/Reject (`StudentDetailPage.tsx:489-498`) đã có. Chưa kiểm chứng guardrail deterministic của one-shot Brief (`BE-14`) và triage badge (`FE-13`). | `SWE1` + `SWE2` |
+| **Q-OBS** 🟠 | Hoàn thiện JSON log (`BE-11`) và UI telemetry (`FE-10`) | `/metrics` đã có (`app.py:739`); `StructuredLogger.log_event` và `write_run_summary` còn `NotImplementedError` (`observability.py:31-33,160-162` tại `e8e8cdd`). | `SWE1` + `SWE2` |
+| **Q-APP-PARITY** 🟡 | Gap chất lượng dữ liệu/AI | `ml_gate.py:368` mới có 5 cột fairness (thiếu `age_band`, `imd_band`; chưa có ECE); `llm_judge.py` chưa hiệu chỉnh với người chấm (`AI-06`), chưa có nghiên cứu giá trị với cố vấn thật (`AI-07`). Bản AI mô phỏng không thay thế hai mục này. | `AIE` |
 
 ### 3.2. Triển khai & Vận hành Cloud (Chọn theo Cloud Đang Có Credit)
 
 | ID | Vấn đề Cần Chốt / Thực thi | Gợi ý Hiện tại | Owner |
 |---|---|---|---|
-| **Q-CLOUD-ACTIVE** | Chọn cloud mục tiêu cho đợt demo/bảo vệ sắp tới (Option A hay Option B) | Tùy credit/tài khoản sẵn có tại thời điểm chạy demo. Option B (DO) có lợi thế chạy sẵn shared volume `/evaluations` + `/activity` + Prometheus + Ollama fallback. | Người dùng / `MLOPS` |
+| **Q-CLOUD-ACTIVE** | Đã trả lời: cloud live là **OCI** | `OPS-06` chuyển sang OCI; `OPS-08` đóng. Biên bản smoke test cho `OPS-06` chưa kiểm chứng. | `MLOPS` |
 | **Q-PRICE** | Cấu hình SKU cuối cùng khi bật cloud tương ứng | **Option B (DO):** `s-4vcpu-8gb` + 50 GB Volume (~`$63/mo`, mặc định `prod.yaml`) hoặc tối thiểu `s-2vcpu-4gb` (~`$34/mo`, tắt `ollama` container).<br>**Option A (Azure):** dev SKU ~`$30–39/mo` (`infra/README.md`). | Người dùng |
-| **Q-DO-PROVISION** | Provision Droplet VM thật, domain & TLS HTTPS (`443`) (`OPS-06`, `OPS-07`) | Chạy Terraform `infra/digitalocean/`, mở TLS 443 trên Nginx, ghi nhận Droplet IP/VPC vào runbook và chạy diễn tập GameDay (`rollback-do.sh`, `--mode rollback`, `restore-db.sh`). | Người dùng / `MLOPS` |
-| **Q-DO-SECRETS** | Nạp GitHub Environment `production` secrets (`DO_HOST`, `DO_USER`, `DO_SSH_KEY`, `DO_PORT`, `GHCR_READ_TOKEN`) & runtime `.env` | Tạo SSH key `ed25519` riêng cho `lgops`; tuyệt đối không dùng SSH key cá nhân. | Người dùng / `MLOPS` |
+| **Q-OCI-DRILL** | Đối chiếu `OPS-07` (GameDay) với các lần diễn tập lỗi/khôi phục trên OCI | Chưa kiểm chứng; ghi biên bản vào `docs/06-testing/`. | `MLOPS` |
+| **Q-RESCORE-DEPLOY** | Xác minh rescore trên production sau release có `GAP-P1` | Chạy ML pipeline một lần để công bố `artifacts/serving`, rồi thử xem trước và xác nhận rescore. | `MLOPS` |
 | **Q-AZURE-PARITY** | Nếu triển khai Option A lên prod/demo đầy đủ: mount Azure Files `lgdata` vào `ca-lg-dev-api` | Cập nhật `infra/env/dev/apps.tf` để container API đọc được `EVALUATIONS_DIR` và `OULAD_DATA_DIR`, và xác nhận ticket Admin (`admin-requests.md`) nếu cần OIDC. | `MLOPS` |

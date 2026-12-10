@@ -1,12 +1,13 @@
 # LearnGuard — Hardened Multi-Stage Production Dockerfile for Backend API (BE-MLOPS)
-# Build context = BE-MLOPS repository root.
+# Build context = BE-MLOPS repository root; second context `ml` = Data-ML-MLOPS (the `ml` pin).
 # Build command:
-#   docker build -f learnguard-platform/deploy/docker/Dockerfile.api -t ghcr.io/<org>/learnguard-api:<tag> ./BE-MLOPS
+#   docker build -f learnguard-platform/deploy/docker/Dockerfile.api --build-context ml=./Data-ML-MLOPS \
+#     -t ghcr.io/<org>/learnguard-api:<tag> ./BE-MLOPS
 
 # ---------------------------------------------------------------------------
 # Stage 1: Build virtual environment with backend package and Alembic
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS builder
+FROM python:3.12.16-slim AS builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -31,9 +32,35 @@ RUN pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel
     test -s "$pkg/services/advisor_guidelines.md"
 
 # ---------------------------------------------------------------------------
-# Stage 2: Minimal non-root runtime image
+# Stage 2: Separate virtual environment for `python -m learnguard.ml.rescore`.
+# Same base image and install commands as Dockerfile.ml, so the API unpickles model artifacts with the
+# libraries that trained them.
 # ---------------------------------------------------------------------------
-FROM python:3.12-slim AS runtime
+FROM python:3.12.16-slim AS ml-builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /build
+
+RUN python -m venv /opt/ml-venv
+ENV PATH="/opt/ml-venv/bin:${PATH}"
+
+COPY --from=ml requirements.txt pyproject.toml ./
+COPY --from=ml src ./src
+
+RUN pip install --no-cache-dir --upgrade "pip>=25.0" "setuptools>=78.1.1" "wheel>=0.46.2" && \
+    pip install --no-cache-dir -r requirements.txt "mlflow-skinny==3.10.1" && \
+    pip install --no-cache-dir --no-deps . && \
+    pip uninstall -y nvidia-nccl-cu12 && \
+    python -c "import xgboost"
+
+# ---------------------------------------------------------------------------
+# Stage 3: Minimal non-root runtime image
+# ---------------------------------------------------------------------------
+FROM python:3.12.16-slim AS runtime
 
 LABEL org.opencontainers.image.title="learnguard-api" \
       org.opencontainers.image.description="LearnGuard Advisor Backend API (FastAPI + SQLAlchemy + LiteLLM)" \
@@ -41,7 +68,11 @@ LABEL org.opencontainers.image.title="learnguard-api" \
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PATH="/opt/venv/bin:${PATH}"
+    PATH="/opt/venv/bin:${PATH}" \
+    MPLCONFIGDIR=/tmp/learnguard-matplotlib \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1
 
 WORKDIR /app
 
@@ -60,6 +91,22 @@ COPY --from=builder /opt/venv /opt/venv
 RUN find /opt/venv -name "setuptools-70*" -exec rm -rf {} + 2>/dev/null || true && \
     /opt/venv/bin/pip install --no-cache-dir --upgrade "setuptools>=78.1.1" && \
     rm -rf /opt/venv/lib/python*/site-packages/pip* /opt/venv/lib/python*/site-packages/setuptools* /opt/venv/lib/python*/site-packages/wheel*
+COPY --from=ml-builder /opt/ml-venv /opt/ml-venv
+# `evaluation-disabled` stands in for the ML CLI of POST /evaluations/run: the pinned ML `evaluate all`
+# does not accept the backend's arguments and the API's artifacts are read-only.
+RUN rm -rf /usr/local/lib/python*/ensurepip \
+        /opt/ml-venv/lib/python*/site-packages/pip* /opt/ml-venv/lib/python*/site-packages/setuptools* \
+        /opt/ml-venv/lib/python*/site-packages/wheel* /opt/ml-venv/lib/python*/site-packages/_distutils_hack \
+        /opt/ml-venv/lib/python*/site-packages/distutils-precedence.pth \
+        /usr/local/bin/pip* /usr/local/bin/wheel /opt/ml-venv/bin/pip* /opt/ml-venv/bin/wheel && \
+    /opt/ml-venv/bin/python -c "import learnguard.ml.rescore, xgboost" && \
+    mkdir -p /opt/learnguard-ml /tmp/learnguard-matplotlib && \
+    chown -R learnguard:learnguard /tmp/learnguard-matplotlib && \
+    printf '%s\n' '#!/bin/sh' \
+        'echo "Chức năng chạy đánh giá từ giao diện chưa được bật trên máy chủ này." >&2' \
+        'exit 3' > /opt/learnguard-ml/evaluation-disabled && \
+    chmod 0755 /opt/learnguard-ml/evaluation-disabled
+
 COPY alembic.ini ./
 COPY src ./src
 COPY migrations ./migrations

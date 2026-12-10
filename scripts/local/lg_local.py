@@ -244,8 +244,10 @@ def source_tag(path):
 
 
 def image_names(sources):
-    return {f"LG_{name.upper()}_IMAGE": f"learnguard-local/{name}:{source_tag(path)}"
-            for name, path in sources.items()}
+    tags = {name: source_tag(path) for name, path in sources.items()}
+    if "api" in tags and "ml" in tags:  # the API image also ships the ML rescore code
+        tags["api"] += f"-ml{tags['ml']}"
+    return {f"LG_{name.upper()}_IMAGE": f"learnguard-local/{name}:{tag}" for name, tag in tags.items()}
 
 
 def configure(stack, args):
@@ -348,8 +350,9 @@ def build(stack, sources):
     values = stack.env()
     for name, path in sources.items():
         say(f"Building {name} from {path}")
+        extra = ["--build-context", f"ml={sources['ml']}"] if name == "api" else []
         stack.run(["docker", "build", "--quiet", "-f", PLATFORM / f"deploy/docker/Dockerfile.{name}",
-                   "-t", values[f"LG_{name.upper()}_IMAGE"], path])
+                   "-t", values[f"LG_{name.upper()}_IMAGE"], *extra, path])
     say("Building the Airflow image")
     stack.run(["docker", "build", "--quiet", "-t", values["LG_AIRFLOW_IMAGE"], PLATFORM / "airflow"])
 
@@ -404,6 +407,8 @@ def up(stack, args):
     say("Starting database, migrations, accounts and application")
     stack.dc(*wait, *CORE)
     stack.dc("run", "--rm", "--no-deps", "db-migrate")
+    # Again after the migrations: some grants apply to tables that Alembic creates.
+    stack.dc("exec", "-T", "postgres", "bash", "/docker-entrypoint-initdb.d/10-init-db.sh")
     stack.dc("--profile", "ops", "run", "--rm", "--no-deps", "seed-users")
     stack.dc("up", "-d", "--wait", "--wait-timeout", "300", *APP)
     demo_sh(stack, "init-db")

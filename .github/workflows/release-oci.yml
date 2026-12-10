@@ -4,7 +4,8 @@
 #   PR   (paths below)  -> platform tests -> build (arm64) + Trivy scan. Nothing is pushed or deployed.
 #   push to main        -> platform tests -> build -> scan -> push :<sha> -> resolve @sha256 -> deploy
 #                          (environment `production` approval) -> record prod.yaml via PR.
-#   workflow_dispatch   -> same as push; `deploy` input controls the deploy stage.
+#                          The deploy runs only when repository variable AUTO_DEPLOY_PROD == 'true'.
+#   workflow_dispatch   -> same build; `deploy` input controls the deploy stage.
 #
 # Upstream pins live in deploy/releases/sources.yaml (bumped by bump-sources.yml via PR).
 # =============================================================================
@@ -13,25 +14,29 @@ name: Release — Build, Scan, Deploy to OCI
 on:
   pull_request:
     paths:
-      - "deploy/releases/sources.yaml"
-      - "deploy/docker/**"
-      - "deploy/digitalocean/**"
+      - "deploy/**"
+      - "!deploy/releases/prod.yaml"  # written by `record`; it must not start another release
+      - "!deploy/**/*.md"
       - "scripts/**"
+      - "airflow/**"
       - ".github/workflows/release-oci.yml"
       - ".github/workflows/cd-oci-prod.yml"
+  # Deploys only with AUTO_DEPLOY_PROD == 'true' (see deploy/README-first-deploy.md).
+  # Paths are what a release ships: the images' Dockerfiles and the directories run-deploy.sh syncs.
   push:
     branches: [main]
     paths:
-      - "deploy/releases/sources.yaml"
-      - "deploy/docker/**"
-      - "deploy/digitalocean/**"
+      - "deploy/**"
+      - "!deploy/releases/prod.yaml"  # written by `record`; it must not start another release
+      - "!deploy/**/*.md"
       - "scripts/**"
+      - "airflow/**"
   workflow_dispatch:
     inputs:
       deploy:
         description: "Deploy to the OCI VM after build (only honoured on main; requires production approval)"
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -56,12 +61,12 @@ jobs:
       namespace: ${{ steps.read.outputs.namespace }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -102,6 +107,10 @@ jobs:
               include.append({"component": name, **{k: str(c[k]) for k in ("image_name", "repo", "ref", "dockerfile", "context_dir")}})
               images[name] = c["image_name"]
 
+          # The API image ships the ML rescore code: its build takes the `ml` pin as a second context.
+          for key, source in (("ml_repo", "repo"), ("ml_ref", "ref"), ("ml_context_dir", "context_dir")):
+              include[0][key] = str(comps["ml"][source])
+
           namespace = os.environ["GITHUB_REPOSITORY_OWNER"].lower()
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as fh:
               fh.write(f"matrix={json.dumps({'include': include}, separators=(',', ':'))}\n")
@@ -125,21 +134,30 @@ jobs:
       PUSH: ${{ github.event_name != 'pull_request' }}
     steps:
       - name: Checkout learnguard-platform
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: learnguard-platform
           persist-credentials: false
 
       - name: Checkout upstream ${{ matrix.repo }}@${{ matrix.ref }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: ${{ matrix.repo }}
           ref: ${{ matrix.ref }}
           path: ${{ matrix.context_dir }}
           persist-credentials: false
 
+      - name: Checkout ML rescore source ${{ matrix.ml_ref }} (second build context)
+        if: matrix.component == 'api'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ matrix.ml_repo }}
+          ref: ${{ matrix.ml_ref }}
+          path: ${{ matrix.ml_context_dir }}
+          persist-credentials: false
+
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
       # Changes once a day: busts the cached OS-upgrade layer so security fixes released since the
       # last cached build (e.g. a new libcrypto3) are not frozen out of the image.
@@ -148,9 +166,10 @@ jobs:
         run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
 
       - name: Build image (linux/arm64) for scanning
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: ${{ matrix.context_dir }}
+          build-contexts: ${{ matrix.component == 'api' && format('ml={0}', matrix.ml_context_dir) || '' }}
           file: learnguard-platform/${{ matrix.dockerfile }}
           platforms: linux/arm64
           load: true
@@ -161,7 +180,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-arm64
 
       - name: Trivy vulnerability scan (CRITICAL,HIGH)
-        uses: aquasecurity/trivy-action@0.35.0
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # 0.35.0
         with:
           image-ref: ${{ env.IMAGE_REF }}
           format: table
@@ -172,7 +191,7 @@ jobs:
 
       - name: Log in to GHCR
         if: env.PUSH == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -198,10 +217,10 @@ jobs:
       fe_image: ${{ steps.digests.outputs.fe_image }}
     steps:
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -242,7 +261,7 @@ jobs:
     name: Deploy to OCI (production)
     needs: [resolve, platform-tests]
     if: >-
-      github.event_name == 'push' ||
+      (github.event_name == 'push' && vars.AUTO_DEPLOY_PROD == 'true') ||
       (github.event_name == 'workflow_dispatch' && inputs.deploy == true && github.ref == 'refs/heads/main')
     permissions:
       contents: read
@@ -255,6 +274,35 @@ jobs:
       ml_image: ${{ needs.resolve.outputs.ml_image }}
       sha: ${{ github.sha }}
     secrets: inherit
+
+  auto-deploy-off:
+    name: Automatic deploy is off
+    needs: [resolve, platform-tests]
+    if: github.event_name == 'push' && vars.AUTO_DEPLOY_PROD != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Explain how to enable the automatic deploy
+        run: |
+          message="Images were built, scanned and pushed; nothing was deployed. To deploy automatically: configure required reviewers on the production environment, then set repository variable AUTO_DEPLOY_PROD=true (deploy/README-first-deploy.md)."
+          echo "::notice title=Automatic deploy is off::${message}"
+          echo "${message}" >> "$GITHUB_STEP_SUMMARY"
+
+  # The application deploy stays successful (so `record` runs) while a monitoring failure stays red.
+  monitoring:
+    name: Monitoring timer check
+    needs: [deploy]
+    if: >-
+      !cancelled() && needs.deploy.result == 'success' && needs.deploy.outputs.monitoring == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report the monitoring timer failure
+        run: |
+          echo "::error title=Monitoring timer not verified::The application is deployed; see the monitoring step of the deploy job."
+          exit 1
 
   record:
     name: Record release in deploy/releases/prod.yaml
@@ -272,13 +320,13 @@ jobs:
       FE_IMAGE: ${{ needs.resolve.outputs.fe_image }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: true
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 

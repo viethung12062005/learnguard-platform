@@ -113,6 +113,136 @@ sudo -u lgops cat /opt/learnguard/deploy/digitalocean/.app-accounts
 
 To rotate a password, set the new value with `scripts/oci/set-secret.sh SEED_ADMIN_PASSWORD` (same for advisor), set `SEED_FORCE=true`, run `docker compose --profile ops run --rm seed-users`, set `SEED_FORCE=false`, and update the matching line in `.app-accounts`. The deploy fails if `seed-users` fails, so merge the backend pin that contains `learnguard_backend.seed_users` before this change reaches a release.
 
+## Advisor workflow: pins, rescore, demo data and feedback report
+
+All commands run on the VM as `lgops`. These steps need the backend, ML and frontend changes of GAP-02 to be merged and released first.
+
+### Pins and one rescore
+
+1. After the BE, ML and FE changes are merged, let `bump-sources.yml` (or a manual edit of `deploy/releases/sources.yaml`) pin the merge commits, then release and deploy.
+2. Run one batch so that the new ML code scores the cohort again. This writes the 14-day activity facts and the risk trajectory; until then the UI shows them as not available.
+
+```bash
+cd /opt/learnguard/deploy/digitalocean
+docker compose --project-name learnguard-prod --env-file .env -f docker-compose.prod.yml --profile batch run --rm ml-worker
+```
+
+Expected: exit zero, and `ls /opt/learnguard/data/artifacts/serving/scoring/` lists `snapshot.display_facts.parquet`. The default mode may retrain when drift is detected. To undo a bad release, use the rollback steps above.
+
+### Demo data (simulated records, demo stack only)
+
+`scripts/demo/seed_demo_data.py` creates five `@example.invalid` accounts (admin, three advisors, one manager), assignments (40, 25, 0), and back-dated contacts, deferrals and assessments. It writes straight to the database, because the API cannot back-date a record. It deletes nothing, does not touch students that already have advisor records, and a second run writes nothing. The records cannot be removed with the API role, so back up the database first (`scripts/cd/backup-db.sh`).
+
+The accounts include an administrator that can sign in on the public site: use a long random password and keep it in a password manager.
+
+```bash
+read -rsp 'Demo account password: ' DEMO_ACCOUNT_PASSWORD && export DEMO_ACCOUNT_PASSWORD
+DEMO_SEED_CONFIRM=simulated-demo-data docker exec -i -e DEMO_SEED_CONFIRM -e DEMO_ACCOUNT_PASSWORD \
+  lg-api python - < /opt/learnguard/scripts/demo/seed_demo_data.py
+unset DEMO_ACCOUNT_PASSWORD
+```
+
+Expected: `demo data: written`, the student keys chosen for SV01 to SV12 (keep them with the demo notes), an empty `warnings` list, and one `OULAD:` line with a non-zero count per presentation. A warning names a demo condition that the loaded predictions do not meet. An `OULAD: WARNING` line means `POST /outcomes/replay` cannot work: `studentInfo.csv` in `/opt/learnguard/data/oulad` is missing or does not match the predictions. Dates are relative to the seeding day, so seed on or just before the demo day.
+
+### Feedback report (by hand)
+
+There is no scheduler. Run it when the report should be refreshed:
+
+```bash
+/opt/learnguard/scripts/cd/feedback-report.sh
+```
+
+It signs in with `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` from `.env` (override with `FEEDBACK_ADMIN_EMAIL` / `FEEDBACK_ADMIN_PASSWORD`), and replaces `/opt/learnguard/data/artifacts/monitoring/feedback_report.json`. A failed run keeps the previous report. The API shows the report only with a backend release that reads `MONITORING_FEEDBACK_REPORT`; the script itself needs an ML image that contains `learnguard.evaluation.feedback_report`.
+
+## Giám sát hằng ngày
+
+Mỗi ngày lúc 03:30 (giờ của VM, trễ ngẫu nhiên tối đa 10 phút) timer `learnguard-monitoring.timer` chạy `scripts/cd/monitoring-daily.sh` bằng user `lgops`. Script làm lần lượt năm bước và ghi đúng các file mà backend đọc (trong container `lg-api`: `/mnt/data/artifacts/...`, trên VM: `/opt/learnguard/data/artifacts/...`):
+
+| Bước | Việc làm | File backend đọc |
+| --- | --- | --- |
+| `scorecards` | scorecard behavioral của champion (`behavioral_gate.py`) | `EVALUATIONS_DIR/monitoring-<ts>/` và `MONITORING_BEHAVIORAL_REPORT` (`monitoring/eval_behavioral.json`) |
+| `release-cards` | `learnguard evaluate release`: scorecard data, ML và LLM của release đang chạy (không gọi LLM bên ngoài, `--judge-sample` giữ mặc định 0) | `EVALUATIONS_DIR/monitoring-<ts>-release/` |
+| `drift` | `retrain_pipeline.py --mode detect-only` so với release đang chạy | `MONITORING_DRIFT_REPORT` (`monitoring/drift_report.json`) |
+| `feedback` | `scripts/cd/feedback-report.sh` | `MONITORING_FEEDBACK_REPORT` (`monitoring/feedback_report.json`) |
+| `model-card` | `serving_links.py` làm mới model card và serving links | `MONITORING_EVALUATION_REPORT` (`monitoring/evaluation_report.json`), `MONITORING_ACTIVE_RELEASE` (`model-releases/active_release.json`, chỉ pipeline ML ghi, script chỉ kiểm tra) |
+
+Điều kiện của bước `release-cards`:
+
+- Pin của package ML (`ml` trong `deploy/releases/sources.yaml`) phải là commit có lệnh `learnguard evaluate release`. `ml` đang bị đóng băng qua `FROZEN_COMPONENTS`, nên phải mở đóng băng, bump pin và build lại ảnh ML thì lệnh mới có. Trước đó log ghi `this ML image has no "learnguard evaluate release"` và bước được bỏ qua.
+- Scorecard LLM đọc `llm_calls`, `briefs`, `decisions` bằng `LEARNGUARD_PG_DSN` của container `ml-worker` (role `lg_ml_writer`), dựa trên quyền đọc theo cột ở mục dưới. Nếu quyền chưa được áp dụng hoặc bảng chưa được migrate, log ghi `SKIP llm card` và chỉ có scorecard data và ML.
+- Một scorecard có check `fail` vẫn được xuất bản và bước vẫn `ok`. Bước chỉ `FAILED` khi lệnh không tính được ít nhất một card (mã 1, các card còn lại vẫn được giữ) hoặc lỗi hẳn (mã 2).
+- Mỗi ngày bước này tạo thêm một thư mục trong `EVALUATIONS_DIR`; chưa có cơ chế tự dọn.
+
+Bước nào thiếu điều kiện (chưa có champion, không có dữ liệu OULAD mới, `lg-api` không chạy, một lượt ML đang giữ `/opt/learnguard/.ml.lock`) thì được bỏ qua và ghi `skipped` trong log, không tính là lỗi. Một bước lỗi không dừng các bước sau, file cũ được giữ nguyên, và script thoát với mã 1. Hai lượt chạy không bao giờ chồng nhau (mã 75 nếu lượt trước chưa xong).
+
+### Quyền đọc của role ML cho scorecard LLM
+
+| Bảng | Cột được `SELECT` |
+| --- | --- |
+| `llm_calls` | `call_id`, `brief_id`, `model`, `status`, `latency_ms`, `cost_usd` |
+| `briefs` | `brief_id`, `code_module`, `code_presentation`, `student_key`, `version`, `content`, `citations`, `created_at` |
+| `decisions` | `decision_id`, `brief_id`, `action` |
+
+Không cấp ghi, không cấp bảng nào khác; ghi chú tự do của advisor (`decisions.feedback`), `user_id` và số token không đọc được. Quyền nằm trong `deploy/digitalocean/init-db.sh` (và `deploy/db/roles.sql` cho cách cài tay). Mỗi lần deploy, `deploy-do.sh` chạy bản `init-db.sh` vừa đồng bộ trước và sau `db-migrate`, nên database đã khởi tạo từ trước cũng nhận quyền mà không cần tạo lại container; chạy lại nhiều lần là an toàn. Không dùng `exec postgres bash /docker-entrypoint-initdb.d/10-init-db.sh` để áp dụng thay đổi: container đang chạy vẫn thấy file cũ cho đến khi được tạo lại.
+
+Kiểm tra sau deploy (chỉ đọc):
+
+```bash
+sudo docker exec lg-postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT table_name, privilege_type, string_agg(column_name, $$,$$ ORDER BY column_name) FROM information_schema.column_privileges WHERE grantee = $$lg_ml_writer$$ AND table_name IN ($$llm_calls$$, $$briefs$$, $$decisions$$) GROUP BY 1, 2"'
+```
+
+Mong đợi: đúng ba dòng, `privilege_type` là `SELECT`, cột như bảng trên.
+
+Thu hồi (có hiệu lực ngay, script giám sát sẽ ghi `SKIP llm card`):
+
+```bash
+sudo docker exec lg-postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "REVOKE SELECT ON public.llm_calls, public.briefs, public.decisions FROM lg_ml_writer"'
+```
+
+Lần deploy kế tiếp sẽ cấp lại. Muốn thu hồi lâu dài phải xóa khối `llm_read` khỏi `init-db.sh` và `roles.sql` qua PR, deploy, rồi chạy lệnh `REVOKE` trên (xóa khối không tự thu hồi quyền đã cấp).
+
+### Cài đặt timer
+
+Cài đặt (chạy một lần trên VM, bằng người có sudo; các file đã nằm trên VM sau lần deploy có chứa tính năng này):
+
+```bash
+sudo /opt/learnguard/scripts/oci/install-monitoring-timer.sh --dry-run
+sudo /opt/learnguard/scripts/oci/install-monitoring-timer.sh
+```
+
+Mong đợi: lệnh đầu chỉ in các hành động; lệnh thứ hai tạo thư mục log `/opt/learnguard/data/artifacts/monitoring/logs` cho `lgops`, chép hai unit vào `/etc/systemd/system` và bật timer. Chạy lại lệnh là an toàn.
+
+Kiểm tra:
+
+```bash
+systemctl list-timers learnguard-monitoring.timer
+sudo -u lgops ls -l --time-style=full-iso /opt/learnguard/data/artifacts/monitoring/
+sudo -u lgops ls -t /opt/learnguard/data/artifacts/monitoring/logs | head -3
+journalctl -u learnguard-monitoring.service -n 40 --no-pager
+```
+
+Mong đợi: cột `NEXT` của timer là 03:30 ngày kế tiếp; sau lần chạy đầu, mtime của `drift_report.json`, `eval_behavioral.json`, `feedback_report.json` và `evaluation_report.json` là hôm nay (file nào bị bỏ qua vì chưa có dữ liệu thì giữ mtime cũ hoặc chưa tồn tại, API báo "not available"); dòng cuối của log là `summary: ok=[...] skipped=[...] failed=[...]`. Script giữ 30 log mới nhất.
+
+Chạy tay một lần (không đợi timer; xem trước bằng `--dry-run`):
+
+```bash
+sudo -u lgops /opt/learnguard/scripts/cd/monitoring-daily.sh --dry-run
+sudo systemctl start learnguard-monitoring.service
+journalctl -u learnguard-monitoring.service -f
+```
+
+Lỗi thường gặp: `another monitoring run is in progress` nghĩa là lượt trước còn chạy (không phải lỗi). `step feedback: FAILED` thường do ảnh ML chưa có `learnguard.evaluation.feedback_report` hoặc mật khẩu admin trong `.env` sai; xem [Feedback report](#feedback-report-by-hand). `failed=[drift]` với `QUARANTINE_AND_SAFE_MODE` là phát hiện lỗi chất lượng dữ liệu thật, đọc `drift_report.json` trước khi làm gì khác.
+
+Tắt hoặc rollback (không đụng tới deploy hay dữ liệu; file giám sát và log được giữ):
+
+```bash
+sudo systemctl disable --now learnguard-monitoring.timer
+# gỡ hẳn unit:
+sudo /opt/learnguard/scripts/oci/install-monitoring-timer.sh --uninstall
+```
+
+Mong đợi: `systemctl list-timers learnguard-monitoring.timer` không còn dòng nào. Các file `monitoring/*.json` cũ vẫn được API đọc như trước; xóa `monitoring/.state/` nếu muốn lần chạy sau tính lại từ đầu.
+
 ## Backend authentication settings
 
 The API container runs with `APP_ENV=production` and refuses to start when `JWT_SECRET` is shorter than 32 characters or `AUTH_REQUIRED=false`. `/health` and `/metrics` need no token in backend revisions that expose both; nginx does not publish `/metrics`.
@@ -132,7 +262,7 @@ Token lifetime is `JWT_EXPIRE_MINUTES` (platform default 480; set it in `.env` t
 
 ### UI-triggered evaluation runs
 
-Keep `ML_REPO_DIR` unset, which disables `POST /evaluations/run`. Newer backend revisions pass `--evaluations-dir` to `learnguard evaluate all`, and ML pin `72c96cd` does not accept that option. Enable it only together with an ML pin that does, and a writable evaluations mount.
+`POST /evaluations/run` stays disabled. `ML_REPO_DIR` is set only for rescore, and `ML_EVAL_LEARNGUARD_BIN` points to a path that does not exist, so an evaluation run cannot start. Enable it only together with an ML pin that accepts the options of the backend, and a writable evaluations mount.
 
 ## Automatic CI/CD from upstream pushes
 
@@ -145,7 +275,7 @@ Upstream repositories (`ntk223/BE-MLOPS`, `ntk223/FE-MLOPS`, `ntk223/Data-ML-MLO
 3. **Poll (<=15 min)** — `.github/workflows/bump-sources.yml` runs every 15 minutes (or on `workflow_dispatch` / `repository_dispatch` `upstream-updated`) and updates `deploy/releases/sources.yaml` for unfrozen components whose upstream HEAD moved.
 4. **Bump PR** — changes are force-pushed to the single rolling branch `release/bump-sources-auto`, creating or updating the PR titled `chore(release): bump upstream sources (auto)`.
 5. **Platform CI** — PR workflows (including ARM64 image build and Trivy scan in `release-oci.yml`) run on the bump PR. If no checks appear within 5 minutes, auto-merge is skipped. If any check fails, the PR stays open with a comment listing the failing checks.
-6. **Auto-merge & release trigger** — when all PR checks pass (and `AUTO_MERGE_BUMPS` is not `false`), the workflow squash-merges the PR, deletes the rolling branch, and dispatches `release-oci.yml --ref main -f deploy=true` (required because merges made with `GITHUB_TOKEN` do not trigger `push` workflows).
+6. **Auto-merge & release trigger** — only when `AUTO_MERGE_BUMPS` is `true` (default: off, merge the PR by hand) and all PR checks pass, the workflow squash-merges the PR, deletes the rolling branch, and dispatches `release-oci.yml --ref main` with `deploy` set from `AUTO_DEPLOY_PROD` (required because merges made with `GITHUB_TOKEN` do not trigger `push` workflows). A merge by a person triggers the `push` run of `release-oci.yml`, which deploys only when `AUTO_DEPLOY_PROD` is `true`.
 7. **Release build, scan & ARM64 check** — `release-oci.yml` builds and scans `linux/arm64` images, pushes immutable digests to GHCR, and queues the `deploy` job.
 8. **Manual `production` approval** — deploying to OCI requires human approval of the GitHub `production` environment. **This remains the only manual gate.**
 9. **Deploy, smoke & rollback** — after approval, the OCI Run Command deploys the new digests and runs smoke tests; failed migrations, health checks, or smoke checks trigger automatic rollback via `deploy-do.sh` / `rollback-do.sh`.
@@ -154,7 +284,8 @@ Upstream repositories (`ntk223/BE-MLOPS`, `ntk223/FE-MLOPS`, `ntk223/Data-ML-MLO
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `AUTO_MERGE_BUMPS` | unset (`true`) | Set to `false` to keep opening/updating the bump PR without auto-merging or dispatching `release-oci.yml`. |
+| `AUTO_MERGE_BUMPS` | unset (off) | Set to `true` to auto-merge a green bump PR and dispatch `release-oci.yml`. Otherwise the workflow only opens or updates the PR. |
+| `AUTO_DEPLOY_PROD` | unset (off) | Set to `true`, after configuring required reviewers on `production`, to deploy from unattended releases (push to `main`, bump dispatch). Each deploy still waits for the `production` approval. |
 | `FROZEN_COMPONENTS` | `ml` | Comma-separated list of component keys in `deploy/releases/sources.yaml` excluded from automatic bumps (`ml` is frozen at `72c96cd` while OPS-12 is open). Use `none` to unfreeze all components. |
 
 ### Unfreezing `ml`
@@ -169,7 +300,11 @@ gh variable set FROZEN_COMPONENTS --body none --repo "$GH_REPO"
 
 - **Pause auto-merge only (keep bump PRs for manual review):**
   ```bash
-  gh variable set AUTO_MERGE_BUMPS --body false --repo "$GH_REPO"
+  gh variable delete AUTO_MERGE_BUMPS --repo "$GH_REPO"
+  ```
+- **Stop unattended deploys (images are still built and scanned):**
+  ```bash
+  gh variable delete AUTO_DEPLOY_PROD --repo "$GH_REPO"
   ```
 - **Freeze all components (no bump PRs opened):**
   ```bash

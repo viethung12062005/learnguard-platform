@@ -1,0 +1,17 @@
+[Unit]
+Description=LearnGuard daily production monitoring (scorecards, drift, feedback, model card)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=lgops
+WorkingDirectory=/opt/learnguard
+# Secrets stay in /opt/learnguard/deploy/digitalocean/.env: the script reads single keys from it and
+# docker compose reads it itself. Nothing secret is in this unit. 75 = another run was in progress.
+ExecStart=/opt/learnguard/scripts/cd/monitoring-daily.sh
+SuccessExitStatus=75
+TimeoutStartSec=2h
+Nice=10
+StandardOutput=journal
+StandardError=journal

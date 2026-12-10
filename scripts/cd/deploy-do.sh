@@ -374,15 +374,27 @@ if [[ "${DRY_RUN}" == "false" ]]; then
 
   wait_postgres_healthy || trigger_auto_rollback "postgres_healthcheck_timeout"
 
-  # Re-apply idempotent init-db.sh to guarantee ml_predictions & default privileges before Alembic
-  "${COMPOSE_CMD[@]}" exec -T postgres bash /docker-entrypoint-initdb.d/10-init-db.sh \
+  # Re-apply idempotent init-db.sh to guarantee ml_predictions & default privileges before Alembic.
+  # Feed the synced host file over stdin: the postgres container mounts it as a single file, and rsync
+  # replaces that file, so a container that is not recreated still sees the previous version.
+  "${COMPOSE_CMD[@]}" exec -T postgres bash -s < "${COMPOSE_DIR}/init-db.sh" \
     || trigger_auto_rollback "init_db_roles_failure"
 
   # Run Alembic migrations
   "${COMPOSE_CMD[@]}" run --rm db-migrate \
     || trigger_auto_rollback "alembic_db_migration_failure"
+
+  # Again after the migrations: some grants apply to tables that Alembic creates.
+  "${COMPOSE_CMD[@]}" exec -T postgres bash -s < "${COMPOSE_DIR}/init-db.sh" \
+    || trigger_auto_rollback "init_db_post_migration_grants_failure"
+
+  # Publish the API's serving and monitoring paths for a champion that already exists. Without them
+  # the API only reports rescore and monitoring as unavailable, so a failure does not stop the deploy.
+  "${COMPOSE_CMD[@]}" --profile batch run --rm --no-deps -T --entrypoint python ml-worker \
+    /opt/learnguard/deploy/ml/serving_links.py --artifacts-dir /mnt/data/artifacts \
+    || log "WARNING: Serving paths were not published; rescore stays unavailable until the next ML run."
 else
-  log "[DRY-RUN] Would start postgres, verify init-db.sh roles, and run db-migrate (alembic upgrade head)"
+  log "[DRY-RUN] Would start postgres, run init-db.sh, db-migrate, init-db.sh again and publish serving paths"
 fi
 
 # -----------------------------------------------------------------------------

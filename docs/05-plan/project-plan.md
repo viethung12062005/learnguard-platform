@@ -8,6 +8,8 @@
 
 ## 1. Chiến lược Triển khai Cloud-Portable Dual-Option (**Deploy-Where-Available**)
 
+> **Cập nhật 2026-12-08:** cloud live là **OCI** (`OPS-06` chuyển sang OCI, `OPS-08` đã đóng). Phần dưới là chiến lược gốc.
+
 > [!IMPORTANT]
 > **Nguyên tắc "2 Cloud" — Không chạy song song để tránh tốn chi phí kép:**
 > Dự án duy trì **tính khả chuyển đa đám mây (Cloud-Portable Dual-Option Deployment)**:
@@ -48,11 +50,13 @@
 
 | Thành viên | Vai trò | Tổng Task | `Done` | `In Progress` | `Todo` | Tổng Giờ | Giờ Đã xong | Giờ Còn lại |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`MLOPS`** | MLOps + DevOps + Architect | **23** | **20** | **0** | **3** | **84h** | 72h | **12h** |
-| **`SWE1`** | Backend SWE (`BE-MLOPS`) | **14** | **7** | **1** | **6** | **50h** | 26h | **24h** |
-| **`SWE2`** | Frontend SWE (`FE-MLOPS`) | **13** | **8** | **1** | **4** | **46h** | 26h | **20h** |
-| **`AIE`** | AI / ML Engineer (`Data-ML-MLOPS` + LLM) | **14** | **10** | **1** | **3** | **50h** | 34h | **16h** |
-| **Tổng cộng** | **4 Thành viên** | **64** | **45** | **3** | **16** | **230h** | **158h** | **72h** |
+| **`MLOPS`** | MLOps + DevOps + Architect | **24** | **20** | **1** | **2** | **84h** | 72h | **8h** |
+| **`SWE1`** | Backend SWE (`BE-MLOPS`) | **23** | **9** | **3** | **11** | **50h** | 34h | **16h** |
+| **`SWE2`** | Frontend SWE (`FE-MLOPS`) | **14** | **9** | **1** | **4** | **46h** | 30h | **16h** |
+| **`AIE`** | AI / ML Engineer (`Data-ML-MLOPS` + LLM) | **16** | **10** | **1** | **5** | **50h** | 34h | **16h** |
+| **Tổng cộng** | **4 Thành viên** | **77** | **48** | **6** | **22** | **230h** | **170h** | **56h** |
+
+Số giờ chỉ gồm task đã ước lượng: 13 task GAP-02 chưa ước lượng. Còn 1 task đã đóng không làm (`OPS-08`).
 
 ---
 
@@ -62,7 +66,7 @@
    - M1–M3 chống rò rỉ thời gian (`cutoff_day=27`, 16 probes = 100%) & khóa single-use `2014J`.
    - Logistic v2 + Linear SHAP + Top-20% Alert Budget + `ML-11` (6-slice fairness & calibration).
    - `BE-08`..`BE-10` (JWT Auth + RBAC + thay `system@learnguard.local`), `BE-14` (one-shot `advisor_guidelines.md` + guardrails + `feedback` + reload brief), `FE-09`, `FE-13` (Accept/Reject/Feedback UI + động 7 học phần/4 kỳ).
-   - Triển khai live trên **1 trong 2 cloud khả dụng** (`OPS-06` DO VM hoặc `OPS-08` Azure PaaS) + CI/CD & Drift/Retrain Simulator.
+   - Triển khai live trên **OCI** (`OPS-06`) + CI/CD & Drift/Retrain Simulator; đưa rescore ra môi trường thật (`GAP-P1`).
 2. **SHOULD (Hoàn thành để đạt điểm tối đa Chủ đề 4 & CMU MLIP):**
    - `BE-11` (`observability.py` + Prometheus `/metrics`), `BE-12`, `BE-13`, `FE-10` (`behavioral` + Drift + Telemetry UI), `FE-11`, `FE-12` (Playwright E2E + a11y).
    - `ML-12` (FN cohort + HistGB/TreeSHAP trên `2014B`), `AI-06` (30 dual-human golden briefs + Chat red-team), `AI-07` (Product Value Benchmark), `OPS-07` (GameDay Drills).

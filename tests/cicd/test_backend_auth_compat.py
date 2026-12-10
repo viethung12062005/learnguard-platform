@@ -125,12 +125,18 @@ class ComposeAndImageContractTest(unittest.TestCase):
                 self.assertFalse([k for k in env if str(k).startswith(("JWT_", "AUTH_", "APP_ENV"))])
 
     def test_ui_evaluation_stays_disabled_while_the_ml_pin_lacks_evaluations_dir(self) -> None:
-        # The next backend passes --evaluations-dir, which ML pin 72c96cd rejects.
+        # The backend passes --evaluations-dir, which `evaluate all` of the ML pin rejects. ML_REPO_DIR
+        # (needed for rescore) alone enables the trigger, so the CLI must be the disabled stub.
         # Remove only together with an ML pin whose `evaluate all` accepts that option.
+        stub = "/opt/learnguard-ml/evaluation-disabled"
         for path in COMPOSE_DIR.glob("docker-compose.*.yml"):
             for name, service in self.services(path.name).items():
-                with self.subTest(path=path.name, service=name):
-                    self.assertNotIn("ML_REPO_DIR", str(service.get("environment")))
+                env = service.get("environment") or {}
+                if "ML_REPO_DIR" in str(env):
+                    with self.subTest(path=path.name, service=name):
+                        self.assertEqual(env.get("ML_EVAL_LEARNGUARD_BIN"), stub)
+                        self.assertNotIn("ML_EVAL_MODEL_DIR", env)
+        self.assertIn(stub, (ROOT / "deploy" / "docker" / "Dockerfile.api").read_text(encoding="utf-8"))
 
     def test_api_image_ships_service_markdown_into_the_installed_package(self) -> None:
         text = (ROOT / "deploy" / "docker" / "Dockerfile.api").read_text(encoding="utf-8")

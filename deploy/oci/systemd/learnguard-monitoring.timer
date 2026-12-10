@@ -1,0 +1,11 @@
+[Unit]
+Description=Run LearnGuard daily production monitoring at 03:30 local time
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=10min
+Unit=learnguard-monitoring.service
+
+[Install]
+WantedBy=timers.target

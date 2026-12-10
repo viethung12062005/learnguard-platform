@@ -12,10 +12,16 @@ on:
       ml_image: {type: string, required: true}
       sha: {type: string, required: true}
       dry_run: {type: boolean, required: false, default: false}
+      install_monitoring: {type: boolean, required: false, default: true}
+    outputs:
+      monitoring:
+        description: Outcome of the monitoring timer step (success, failure or skipped)
+        value: ${{ jobs.deploy.outputs.monitoring }}
   workflow_dispatch:
     inputs:
       manifest_commit: {description: 'main commit whose deploy/releases/prod.yaml to redeploy (blank = latest)', type: string}
       dry_run: {description: 'Validate locally without deployment', type: boolean, default: false}
+      install_monitoring: {description: 'After a successful deploy, install and verify the daily monitoring timer on the VM', type: boolean, default: true}
 permissions:
   contents: read
 concurrency:
@@ -35,6 +41,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
+    outputs:
+      monitoring: ${{ steps.monitoring.outcome }}
     permissions:
       contents: read
       actions: read   # manual dispatch reads the recording release run, its jobs and deploy log
@@ -199,3 +207,64 @@ jobs:
         env:
           HOST: ${{ steps.inputs.outputs.host }}
         run: curl -fsS --retry 12 --retry-delay 15 --retry-all-errors "https://${HOST}/healthz"
+      # Monitoring is not the application: this runs only after deploy and smoke test succeeded, and a
+      # failure here never rolls the release back (run-deploy.sh has already finished). The deploy already
+      # rsynced scripts/ and deploy/ (including scripts/cd/monitoring-daily.sh and deploy/oci/systemd/)
+      # into /opt/learnguard through the Run Command above, so only the install and the check remain.
+      # continue-on-error keeps this job (the application deploy) green so the release is still recorded;
+      # the failure is turned into a red job of its own by `monitoring-check` below (manual dispatch)
+      # or by the `monitoring` job of release-oci.yml. A job of its own would need a second approval.
+      - name: Install and verify the monitoring timer (does not roll back the application)
+        id: monitoring
+        continue-on-error: true
+        if: inputs.dry_run != true && inputs.install_monitoring != false
+        env:
+          OCI_CLI_USER: ${{ secrets.OCI_CI_USER_OCID }}
+          OCI_CLI_FINGERPRINT: ${{ secrets.OCI_CI_FINGERPRINT }}
+          OCI_CLI_KEY_CONTENT: ${{ secrets.OCI_CI_PRIVATE_KEY }}
+          OCI_CLI_TENANCY: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_CLI_REGION: ${{ vars.OCI_REGION }}
+          INSTANCE_ID: auto
+          SHA: ${{ steps.inputs.outputs.sha }}
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          cat > "$work/command" <<EOF_COMMAND
+          set -euo pipefail
+          sudo -n bash /opt/learnguard/scripts/oci/verify-monitoring-timer.sh --install --sha $SHA
+          EOF_COMMAND
+          test "$(wc -c < "$work/command")" -lt 3000
+          set +e
+          bash scripts/oci/remote-run.sh --instance-id "$INSTANCE_ID" --command-file "$work/command" --timeout 300 --tail 20 2>&1 | tee "$work/output"
+          rc=${PIPESTATUS[0]}
+          set -e
+          line="$(grep -E '^\[monitoring\] ' "$work/output" | tail -n 1 || true)"
+          if [ "$rc" -eq 0 ] && [[ "$line" == "[monitoring] OK"* ]]; then
+            echo "Monitoring timer: installed and verified. ${line#\[monitoring\] }" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          reason="${line:-no [monitoring] line in the remote output (remote-run exit $rc)}"
+          echo "::error title=Monitoring timer not verified::${reason}. The application release is deployed and was NOT rolled back."
+          {
+            echo "Monitoring timer: NOT verified (${reason#\[monitoring\] })."
+            echo "The application release is deployed and healthy; it was not rolled back."
+            echo "Fix and re-run with the same release, or re-run with install_monitoring=false to skip. See deploy/README-first-deploy.md section 10."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit 1
+  monitoring-check:
+    name: Monitoring timer check
+    needs: [deploy]
+    # Manual dispatch only: when release-oci.yml calls this workflow it raises the red job itself,
+    # because a failed job in here would mark the whole called deploy as failed and skip `record`.
+    if: >-
+      !cancelled() && inputs.api_image == '' && needs.deploy.result == 'success' &&
+      needs.deploy.outputs.monitoring == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report the monitoring timer failure
+        run: |
+          echo "::error title=Monitoring timer not verified::The application is deployed; see the monitoring step of the deploy job."
+          exit 1

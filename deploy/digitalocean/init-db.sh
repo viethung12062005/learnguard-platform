@@ -8,8 +8,10 @@
 # synchronized without colliding with `db-migrate` (`alembic upgrade head`).
 #
 # Ownership boundaries:
-#   - `lg_ml_writer`: owns `public.ml_predictions` (CRUD). No access to backend tables/sequences.
-#   - `lg_api`      : SELECT on `public.ml_predictions`; CRUD on backend tables & sequences
+#   - `lg_ml_writer`: owns `public.ml_predictions` (CRUD). Column-level SELECT on llm_calls, briefs and
+#                     decisions for the LLM scorecard; no other access to backend tables/sequences.
+#   - `lg_api`      : SELECT on `public.ml_predictions` plus UPDATE of its scoring columns (rescore);
+#                     SELECT only on `public.ml_risk_trajectory`; CRUD on backend tables & sequences
 #                     (including future tables created by `alembic upgrade head` via DEFAULT PRIVILEGES).
 # =============================================================================
 set -euo pipefail
@@ -92,6 +94,10 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.ml_predictions TO lg_ml_writer;
 -- API role reads ml_predictions and gets full CRUD on backend-owned tables
 GRANT USAGE ON SCHEMA public TO lg_api;
 GRANT SELECT ON public.ml_predictions TO lg_api;
+-- A confirmed rescore updates the scoring columns of one row (never the key or split, no insert/delete).
+GRANT UPDATE (risk_score, predicted_label, threshold, uncertainty, status, review_reason,
+              model_version, snapshot_version, cutoff_day, top_signals_json, features_json,
+              run_id, scored_at) ON public.ml_predictions TO lg_api;
 
 -- Ensure future tables/sequences created by `db-migrate` (alembic upgrade head) grant CRUD to lg_api
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO lg_api;
@@ -109,6 +115,10 @@ DECLARE
     'llm_calls',
     'chat_sessions',
     'chat_messages',
+    'prediction_rescores',
+    'advisor_assignments',
+    'interventions',
+    'prediction_assessments',
     'alembic_version'
   ];
 BEGIN
@@ -121,6 +131,79 @@ END
 $grants$;
 
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lg_api;
+
+-- Advisor history (GAP-02) is never deleted, and assessments are append-only. Default privileges
+-- already granted full CRUD when the migration created these tables, so take the extra rights back.
+DO $history$
+BEGIN
+  IF to_regclass('public.interventions') IS NOT NULL THEN
+    REVOKE DELETE ON public.interventions FROM lg_api;
+  END IF;
+  IF to_regclass('public.prediction_assessments') IS NOT NULL THEN
+    REVOKE UPDATE, DELETE ON public.prediction_assessments FROM lg_api;
+  END IF;
+END
+$history$;
+
+-- Risk trajectory (F5): written by the ML job, only read by the API. The table comes from a backend
+-- migration, so this applies on the run after `alembic upgrade head`.
+DO $trajectory$
+BEGIN
+  IF to_regclass('public.ml_risk_trajectory') IS NOT NULL THEN
+    ALTER TABLE public.ml_risk_trajectory OWNER TO lg_ml_writer;
+    REVOKE ALL ON public.ml_risk_trajectory FROM lg_api;
+    GRANT SELECT ON public.ml_risk_trajectory TO lg_api;
+  END IF;
+END
+$trajectory$;
+
+-- Feedback loop (GAP-02): deferrals and manual flags are append-only; outcomes are upserted, never
+-- deleted. REVOKE first, because default privileges granted full CRUD. Sequences are covered above.
+DO $feedback$
+BEGIN
+  IF to_regclass('public.student_deferrals') IS NOT NULL THEN
+    REVOKE ALL ON public.student_deferrals FROM lg_api;
+    GRANT SELECT, INSERT ON public.student_deferrals TO lg_api;
+  END IF;
+  IF to_regclass('public.manual_flags') IS NOT NULL THEN
+    REVOKE ALL ON public.manual_flags FROM lg_api;
+    GRANT SELECT, INSERT ON public.manual_flags TO lg_api;
+  END IF;
+  IF to_regclass('public.student_outcomes') IS NOT NULL THEN
+    REVOKE ALL ON public.student_outcomes FROM lg_api;
+    GRANT SELECT, INSERT, UPDATE ON public.student_outcomes TO lg_api;
+  END IF;
+END
+$feedback$;
+
+-- Capacity is read and upserted by the API; the user key is never changed.
+DO $capacity$
+BEGIN
+  IF to_regclass('public.advisor_capacity') IS NOT NULL THEN
+    REVOKE ALL ON public.advisor_capacity FROM lg_api;
+    GRANT SELECT, INSERT ON public.advisor_capacity TO lg_api;
+    GRANT UPDATE (capacity) ON public.advisor_capacity TO lg_api;
+  END IF;
+END
+$capacity$;
+
+-- LLM scorecard (`learnguard evaluate release`): the ML worker READS exactly the columns its store
+-- reader selects, nothing else. Advisor free text (decisions.feedback), user ids and token counts are
+-- not granted. A table whose migration is not applied yet is skipped and granted on the next run.
+DO $llm_read$
+BEGIN
+  IF to_regclass('public.llm_calls') IS NOT NULL THEN
+    GRANT SELECT (call_id, brief_id, model, status, latency_ms, cost_usd) ON public.llm_calls TO lg_ml_writer;
+  END IF;
+  IF to_regclass('public.briefs') IS NOT NULL THEN
+    GRANT SELECT (brief_id, code_module, code_presentation, student_key, version, content, citations,
+                  created_at) ON public.briefs TO lg_ml_writer;
+  END IF;
+  IF to_regclass('public.decisions') IS NOT NULL THEN
+    GRANT SELECT (decision_id, brief_id, action) ON public.decisions TO lg_ml_writer;
+  END IF;
+END
+$llm_read$;
 EOSQL
 
 log "PostgreSQL initialization and least-privilege role setup completed successfully."

@@ -38,7 +38,9 @@ if ($LASTEXITCODE -ne 0) { throw "az acr login failed" }
 
 Write-Host "== docker build $image =="
 # Dockerfile nằm ngoài build context (app repo read-only); -f trỏ tới platform repo.
-docker build -f $dockerfile -t $image $c.app
+# The API image also ships the ML rescore code, taken from the Data-ML-MLOPS checkout.
+$extra = if ($Component -eq "api") { @("--build-context", "ml=$($repoMap.ml.app)") } else { @() }
+docker build -f $dockerfile -t $image @extra $c.app
 if ($LASTEXITCODE -ne 0) { throw "docker build failed" }
 
 Write-Host "== docker push $image =="

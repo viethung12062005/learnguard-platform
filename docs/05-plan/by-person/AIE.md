@@ -7,7 +7,7 @@
 
 **Định nghĩa Hoàn thành (DoD):** `pytest Data-ML-MLOPS/tests -q` pass 100%, mọi artifact có `manifest.json` + `success.json` kèm SHA-256 hợp lệ, không lộ `id_student` thô hoặc thuộc tính nhân khẩu học sang DB/LLM.
 
-Tổng cộng (**khớp 100% [backlog.csv](../backlog.csv)**): **14 tasks (50 giờ)**. Đã hoàn thành: **10 tasks (`☑`, 34 giờ)** · Đang làm: **1 task (`◐`, 4 giờ)** · Cần làm tiếp: **3 tasks (`☐`, 12 giờ)**.
+Tổng cộng (**khớp 100% [backlog.csv](../backlog.csv)**): **16 tasks (50 giờ đã ước lượng; 2 task GAP-02 chưa ước lượng giờ)**. Đã hoàn thành: **10 tasks (`☑`, 34 giờ)** · Đang làm: **1 tasks (`◐`, 4 giờ)** · Cần làm tiếp: **5 tasks (`☐`, 12 giờ đã ước lượng)**.
 
 ---
 
@@ -41,5 +41,16 @@ Tổng cộng (**khớp 100% [backlog.csv](../backlog.csv)**): **14 tasks (50 gi
 
 | ✓ | ID | Công việc (Work) | Điều kiện hoàn thành (Done when) | Giờ | Phụ thuộc | Story / Req |
 | :---: | :--- | :--- | :--- | :---: | :--- | :--- |
-| ☐ | `AI-06` | **Hiệu chỉnh `llm_judge.py` trên 30 Dual-Human Golden Briefs & Thêm Red-Team Tests cho Chat Copilot** | Chấm chéo 2 người trên 30 golden briefs đa trạng thái và hiệu chỉnh `llm_judge.py` (kèm tiêu chí tuân thủ `advisor_guidelines.md`); bổ sung bộ test **red-team / prompt-injection & causal-claim blocking** cho Chat Copilot vào `llm_gate.py`. | 4 | `AI-02`, `BE-14` | `US-08` / `NFR-LLM1` |
-| ☐ | `AI-07` | **Thực thi & Báo cáo Đo lường Giá trị Sản phẩm (`product-value-protocol.md`)** | Thực hiện thí nghiệm đối chứng bấm giờ và chấm chất lượng quyết định trên 10 hồ sơ chuẩn hóa (có vs không có LearnGuard) theo đúng [product-value-protocol.md](../../01-business-analysis/product-value-protocol.md); xuất báo cáo vào `docs/reports/product-value-evaluation.md`. | 4 | `AI-06`, `FE-13` | `US-10` / `FR-07` |
+| ☐ | `AI-06` | **Hiệu chỉnh `llm_judge.py` trên 30 Dual-Human Golden Briefs & Thêm Red-Team Tests cho Chat Copilot** | Chấm chéo 2 người trên 30 golden briefs đa trạng thái và hiệu chỉnh `llm_judge.py` (kèm tiêu chí tuân thủ `advisor_guidelines.md`); bổ sung bộ test **red-team / prompt-injection & causal-claim blocking** cho Chat Copilot vào `llm_gate.py`.<br>_Dự kiến có bản thay thế MVP do AI mô phỏng; không phải hiệu chỉnh/nghiên cứu với người thật và không làm task này thành Done._ | 4 | `AI-02`, `BE-14` | `US-08` / `NFR-LLM1` |
+| ☐ | `AI-07` | **Thực thi & Báo cáo Đo lường Giá trị Sản phẩm (`product-value-protocol.md`)** | Thực hiện thí nghiệm đối chứng bấm giờ và chấm chất lượng quyết định trên 10 hồ sơ chuẩn hóa (có vs không có LearnGuard) theo đúng [product-value-protocol.md](../../01-business-analysis/product-value-protocol.md); xuất báo cáo vào `docs/reports/product-value-evaluation.md`.<br>_Dự kiến có bản thay thế MVP do AI mô phỏng; không phải hiệu chỉnh/nghiên cứu với người thật và không làm task này thành Done._ | 4 | `AI-06`, `FE-13` | `US-10` / `FR-07` |
+
+---
+
+## GAP-02 — Bổ sung sau phân tích khoảng trống (2026-12-08)
+
+Chưa ước lượng giờ. Trạng thái chỉ đổi sau khi đã merge và kiểm chứng.
+
+| ✓ | ID | Công việc (Work) | Điều kiện hoàn thành (Done when) | Giờ | Phụ thuộc | Story / Req |
+| :---: | :--- | :--- | :--- | :---: | :--- | :--- |
+| ☐ | `GAP-F5` | Xu hướng rủi ro theo tuần 2/4/6/8 (ML, BE, Platform, FE) | Pipeline ML ghi `ml_risk_trajectory` với cùng guard chống rò rỉ; điểm chưa chấm hiển thị là khoảng trống. | chưa ước lượng | `ML-07`, `GAP-P1` | `US-06` / `FR-04` |
+| ☐ | `GAP-XGB` | Đưa XGBoost thành ứng viên thật (ràng buộc đơn điệu) | Đạt behavioral gate giữ nguyên ngưỡng và so sánh với Logistic trên cùng tập dữ liệu thật; chỉ đổi champion qua gate và phê duyệt production. | chưa ước lượng | `ML-12` | `US-04` / `NFR-ML1` |

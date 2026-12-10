@@ -117,11 +117,13 @@ jobs:
           echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
 
       - name: Wait for PR checks, auto-merge, and trigger release
-        if: steps.bump.outputs.changed == 'true' && vars.AUTO_MERGE_BUMPS != 'false'
+        if: steps.bump.outputs.changed == 'true' && vars.AUTO_MERGE_BUMPS == 'true'
         timeout-minutes: 45
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
+          # An unattended dispatch is an automatic deploy: same switch as the push trigger.
+          AUTO_DEPLOY: ${{ vars.AUTO_DEPLOY_PROD == 'true' }}
         run: |
           set -euo pipefail
 
@@ -177,8 +179,8 @@ jobs:
           if [ "$verified" -eq 1 ]; then
             # Merge exactly the commit that was verified; fail if the branch moved meanwhile.
             gh pr merge "$PR_NUMBER" --squash --delete-branch --match-head-commit "$HEAD_SHA"
-            gh workflow run release-oci.yml --ref main -f deploy=true
-            printf '\nAuto-merged PR #%s and dispatched %s (%s).\n' "$PR_NUMBER" "\`release-oci.yml\`" "\`deploy=true\`" >> "$GITHUB_STEP_SUMMARY"
+            gh workflow run release-oci.yml --ref main -f "deploy=${AUTO_DEPLOY}"
+            printf '\nAuto-merged PR #%s and dispatched %s (%s).\n' "$PR_NUMBER" "\`release-oci.yml\`" "\`deploy=${AUTO_DEPLOY}\`" >> "$GITHUB_STEP_SUMMARY"
           else
             # shellcheck disable=SC2016
             failed_checks="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" \
