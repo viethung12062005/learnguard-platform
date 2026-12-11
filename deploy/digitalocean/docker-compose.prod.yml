@@ -281,7 +281,8 @@ services:
       - no-new-privileges:true
 
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    # v0.55+ is needed for Docker's containerd image store; older releases report no named containers.
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
     container_name: lg-cadvisor
     profiles:
       - observability
@@ -292,6 +293,7 @@ services:
       - /var/run:/var/run:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
+      - /var/lib/containerd/:/var/lib/containerd:ro
     networks:
       - lg_backend_net
     healthcheck:
