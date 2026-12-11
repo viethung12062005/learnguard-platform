@@ -33,7 +33,8 @@ jobs:
       !cancelled() && (needs.platform-tests.result == 'success' ||
       (inputs.api_image != '' && needs.platform-tests.result == 'skipped'))
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Must stay above the Run Command timeout below, plus the later health checks.
+    timeout-minutes: 80
     environment: production
     permissions:
       contents: read
@@ -193,7 +194,7 @@ jobs:
           sudo -n -u lgops -H bash -c 'set -euo pipefail; repo=/opt/learnguard/repo; export GIT_TERMINAL_PROMPT=0; if [ ! -d "\$repo/.git" ]; then git clone --quiet https://github.com/viethung12062005/learnguard-platform.git "\$repo"; fi; git -C "\$repo" fetch --quiet origin main; git -C "\$repo" merge-base --is-ancestor $SHA origin/main; git -C "\$repo" checkout --quiet --force --detach $SHA; exec bash "\$repo/scripts/oci/run-deploy.sh" --sha $SHA --api-image $API_IMAGE --fe-image $FE_IMAGE --ml-image $ML_IMAGE --host $HOST'
           EOF_COMMAND
           test "$(wc -c < "$command_file")" -lt 3000
-          bash scripts/oci/remote-run.sh --instance-id "$INSTANCE_ID" --command-file "$command_file" --timeout 1800 --tail 80
+          bash scripts/oci/remote-run.sh --instance-id "$INSTANCE_ID" --command-file "$command_file" --timeout 3600 --tail 80
       - name: Check public health endpoint
         if: inputs.dry_run != true
         env:
