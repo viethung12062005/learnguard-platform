@@ -118,16 +118,19 @@ Trên GitHub repository `learnguard-platform`, vào **Settings → Environments 
 
 Chứng chỉ TLS được lưu tại `/opt/learnguard/certs/` (đã được `bootstrap-vm.sh` tạo với quyền `750`, thuộc `lgops:lgops`). Khi `ENABLE_TLS=true` trong `.env` (hoặc truyền `--tls`) và tồn tại `deploy/digitalocean/docker-compose.tls.yml`, `deploy-do.sh` sẽ tự động ghép `-f docker-compose.tls.yml` (mount `nginx.fe.tls.conf` và thư mục `/opt/learnguard/certs`) vào mọi lệnh `docker compose`.
 
+Nginx chạy với GID `101` trong image Alpine. Trước khi bật TLS, đặt nhóm của thư mục chứng chỉ và khóa riêng thành GID `101`, với quyền tương ứng là `0750` và `0640`. Áp dụng các quyền này cả khi dùng lại khóa đã có.
+
 ### Phương án 1 (Khuyến nghị — Zero Renewal): Cloudflare Origin Certificate (`Full (strict)`)
 
 Phù hợp nhất cho production chạy sau Cloudflare DNS proxy vì chứng chỉ có thời hạn tới **15 năm**, không cần cron gia hạn trên VM:
 1. Trên Cloudflare Dashboard → **SSL/TLS → Origin Server → Create Certificate** (chọn RSA 2048 hoặc ECDSA, hostname `*.example.com`, `example.com`).
 2. Lưu Origin Certificate và Private Key vào `/opt/learnguard/certs/` trên Droplet:
    ```bash
-   sudo install -d -o lgops -g lgops -m 750 /opt/learnguard/certs
+   sudo install -d -o lgops -g +101 -m 0750 /opt/learnguard/certs
    # Dán Origin Certificate vào fullchain.pem và Private Key vào privkey.pem
-   chmod 644 /opt/learnguard/certs/fullchain.pem
-   chmod 600 /opt/learnguard/certs/privkey.pem
+   sudo chmod 0644 /opt/learnguard/certs/fullchain.pem
+   sudo chgrp +101 /opt/learnguard/certs/privkey.pem
+   sudo chmod 0640 /opt/learnguard/certs/privkey.pem
    ```
 3. Trên Cloudflare Dashboard → **SSL/TLS → Overview**, chọn chế độ mã hóa **`Full (strict)`**.
 4. Bật TLS trong `.env`:
@@ -152,21 +155,17 @@ Phù hợp nếu trỏ DNS trực tiếp (DNS-only / không qua Cloudflare proxy
    ```
 3. Đồng bộ chứng chỉ sang `/opt/learnguard/certs/` và cấu hình post-renewal hook reload Nginx:
    ```bash
-   sudo cp /etc/letsencrypt/live/learnguard.example.com/fullchain.pem /opt/learnguard/certs/fullchain.pem
-   sudo cp /etc/letsencrypt/live/learnguard.example.com/privkey.pem /opt/learnguard/certs/privkey.pem
-   sudo chown lgops:lgops /opt/learnguard/certs/fullchain.pem /opt/learnguard/certs/privkey.pem
-   sudo chmod 644 /opt/learnguard/certs/fullchain.pem
-   sudo chmod 600 /opt/learnguard/certs/privkey.pem
+   sudo install -d -m 0750 -o lgops -g +101 /opt/learnguard/certs
+   sudo install -m 0644 -o lgops -g lgops /etc/letsencrypt/live/learnguard.example.com/fullchain.pem /opt/learnguard/certs/fullchain.pem
+   sudo install -m 0640 -o lgops -g +101 /etc/letsencrypt/live/learnguard.example.com/privkey.pem /opt/learnguard/certs/privkey.pem
    ```
    Tạo hook gia hạn tự động tại `/etc/letsencrypt/renewal-hooks/deploy/reload-learnguard-nginx.sh`:
    ```bash
    #!/usr/bin/env bash
    set -euo pipefail
-   cp /etc/letsencrypt/live/learnguard.example.com/fullchain.pem /opt/learnguard/certs/fullchain.pem
-   cp /etc/letsencrypt/live/learnguard.example.com/privkey.pem /opt/learnguard/certs/privkey.pem
-   chown lgops:lgops /opt/learnguard/certs/fullchain.pem /opt/learnguard/certs/privkey.pem
-   chmod 644 /opt/learnguard/certs/fullchain.pem
-   chmod 600 /opt/learnguard/certs/privkey.pem
+   install -d -m 0750 -o lgops -g +101 /opt/learnguard/certs
+   install -m 0644 -o lgops -g lgops /etc/letsencrypt/live/learnguard.example.com/fullchain.pem /opt/learnguard/certs/fullchain.pem
+   install -m 0640 -o lgops -g +101 /etc/letsencrypt/live/learnguard.example.com/privkey.pem /opt/learnguard/certs/privkey.pem
    docker exec lg-frontend nginx -s reload
    ```
 
@@ -202,7 +201,7 @@ deny all;
 auth_basic "LearnGuard Pre-Auth";
 auth_basic_user_file /etc/nginx/conf.d/.htpasswd;
 ```
-Mount `preauth.inc` và `.htpasswd` vào `/etc/nginx/conf.d/` trong `frontend` và bỏ chú thích `include /etc/nginx/conf.d/preauth.inc;` trong `nginx.fe.tls.conf` (cổng `80` `/healthz` và `/.well-known/acme-challenge/` đã tắt `auth_basic off;` sẵn để giữ nguyên healthcheck & Certbot) cho đến khi `BE-08`/`BE-09` đi vào hoạt động.
+Mount `preauth.inc` và `.htpasswd` vào `/etc/nginx/conf.d/` trong `frontend` và bỏ chú thích `include /etc/nginx/conf.d/preauth.inc;` trong `nginx.fe.tls.conf` cho đến khi `BE-08`/`BE-09` đi vào hoạt động. Trên cổng HTTP `8080` của container (mặc định là cổng `80` trên host), `/healthz` và `/.well-known/acme-challenge/` đã có `auth_basic off;` để healthcheck và Certbot tiếp tục hoạt động.
 
 ---
 

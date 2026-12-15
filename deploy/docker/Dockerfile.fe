@@ -37,12 +37,16 @@ LABEL org.opencontainers.image.title="learnguard-fe" \
 # CI passes OS_PATCH_DATE (changes daily) so the layer cache cannot keep serving an old
 # `apk upgrade` result: a cached layer once froze libcrypto3 3.5.9 after 3.5.10 was released.
 ARG OS_PATCH_DATE=unset
-RUN echo "os patch date: ${OS_PATCH_DATE}" && apk update && apk upgrade --no-cache && rm -rf /var/cache/apk/* /usr/share/nginx/html/*
+RUN echo "os patch date: ${OS_PATCH_DATE}" && apk update && apk upgrade --no-cache && rm -rf /var/cache/apk/* /usr/share/nginx/html/* \
+    && chown -R nginx:nginx /var/cache/nginx \
+    && sed -i 's|^pid .*;|pid /tmp/nginx.pid;|' /etc/nginx/nginx.conf
 COPY --from=builder /build/dist /usr/share/nginx/html
 
 # Provide a default single-container fallback config if /etc/nginx/conf.d/default.conf is not bind-mounted
+# Single quotes are intentional: nginx variables such as $uri must not be shell-expanded.
+# hadolint ignore=SC2016
 RUN printf 'server {\n\
-    listen 80;\n\
+    listen 8080;\n\
     server_name _;\n\
     root /usr/share/nginx/html;\n\
     index index.html;\n\
@@ -56,9 +60,11 @@ RUN printf 'server {\n\
     }\n\
 }\n' > /etc/nginx/conf.d/default.conf
 
-EXPOSE 80 443
+EXPOSE 8080 8443
+
+USER 101:101
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
-    CMD wget -q -O - http://127.0.0.1:80/healthz | grep -q "ok" || exit 1
+    CMD ["sh", "-c", "wget -q -O - http://127.0.0.1:8080/healthz | grep -q ok"]
 
 CMD ["nginx", "-g", "daemon off;"]
