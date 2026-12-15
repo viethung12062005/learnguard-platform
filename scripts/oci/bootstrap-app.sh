@@ -36,6 +36,8 @@ COMPOSE_DIR="${LG_BASE}/deploy/digitalocean"
 ENV_FILE="${COMPOSE_DIR}/.env"
 TEMPLATE_FILE="${COMPOSE_DIR}/.env.prod.example"
 CERT_DIR="${LG_BASE}/certs"
+# Numeric GID of nginx in the frontend Alpine image.
+NGINX_GID=101
 WEBROOT="/var/www/certbot"
 RENEW_BEFORE_SECS=1209600   # treat a cert as "valid" only if it lives > 14 more days
 
@@ -339,7 +341,7 @@ set -euo pipefail
 SRC="\${RENEWED_LINEAGE:-/etc/letsencrypt/live/${HOST}}"
 install -d -m 0755 -o lgops -g lgops "${CERT_DIR}"
 install -m 0644 -o lgops -g lgops "\${SRC}/fullchain.pem" "${CERT_DIR}/fullchain.pem"
-install -m 0600 -o lgops -g lgops "\${SRC}/privkey.pem" "${CERT_DIR}/privkey.pem"
+install -m 0640 -o lgops -g "+${NGINX_GID}" "\${SRC}/privkey.pem" "${CERT_DIR}/privkey.pem"
 docker exec lg-frontend nginx -s reload || echo "nginx reload skipped (lg-frontend not running)"
 EOF
   "${SUDO[@]}" chmod 0755 "${hook}"
@@ -424,10 +426,12 @@ phase_tls() {
     if [[ "${DRY_RUN}" != "true" ]]; then
       install -d -m 0755 "${CERT_DIR}"
       "${SUDO[@]}" install -m 0644 -o "$(id -u)" -g "$(id -g)" "/etc/letsencrypt/live/${HOST}/fullchain.pem" "${CERT_DIR}/fullchain.pem"
-      "${SUDO[@]}" install -m 0600 -o "$(id -u)" -g "$(id -g)" "/etc/letsencrypt/live/${HOST}/privkey.pem" "${CERT_DIR}/privkey.pem"
+      "${SUDO[@]}" install -m 0640 -o "$(id -u)" -g "+${NGINX_GID}" "/etc/letsencrypt/live/${HOST}/privkey.pem" "${CERT_DIR}/privkey.pem"
     fi
   else
     log "Valid certificate present - skipping issuance."
+    run "${SUDO[@]}" chgrp "+${NGINX_GID}" "${CERT_DIR}/privkey.pem"
+    run "${SUDO[@]}" chmod 0640 "${CERT_DIR}/privkey.pem"
   fi
 
   install_hook_and_timer

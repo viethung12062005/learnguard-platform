@@ -41,7 +41,7 @@ flowchart TB
 
         subgraph DROPLET["DigitalOcean Droplet VM (Ubuntu 24.04 LTS) — /opt/learnguard"]
             subgraph FE_NET["Docker Network: lg_frontend_net (DMZ)"]
-                NGINX["Container: lg-frontend (Nginx + React SPA)\nPorts: 80/443 | Rate-Limit 20r/s | 5 Security Headers\n/ -> Static SPA | /api/* -> api:8000"]
+                NGINX["Container: lg-frontend (Nginx + React SPA)\nContainer ports: 8080/8443 | Default host ports: 80/443\nRate-Limit 20r/s | 5 Security Headers\n/ -> Static SPA | /api/* -> api:8000"]
             end
 
             subgraph BE_NET["Docker Network: lg_backend_net (Private Data Plane — internal: true)"]
