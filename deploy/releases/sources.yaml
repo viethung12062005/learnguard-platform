@@ -25,6 +25,6 @@ components:
   fe:
     image_name: learnguard-fe
     repo: ntk223/FE-MLOPS
-    ref: "0136bc341e628fb81a1cb4b784dd4aee5dcc37c1"
+    ref: "3131e28a493fa5efc2f12ffbec6efdbe92e9fb1c"
     dockerfile: deploy/docker/Dockerfile.fe
     context_dir: FE-MLOPS
