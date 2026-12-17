@@ -271,6 +271,10 @@ phase_env() {
   local model_type
   model_type="$(get_kv LG_MODEL_TYPE "${ENV_FILE}")"
   set_kv LG_MODEL_TYPE "${model_type:-logistic}" "${ENV_FILE}"
+  # Advisor data exists for 2014B only; the backend default (2014J) would give every advisor 403.
+  local term
+  term="$(get_kv CURRENT_PRESENTATION "${ENV_FILE}")"
+  set_kv CURRENT_PRESENTATION "${term:-2014B}" "${ENV_FILE}"
   set_kv LLM_FALLBACK_MODEL "" "${ENV_FILE}"
   set_kv LLM_FALLBACK_API_BASE "" "${ENV_FILE}"
 

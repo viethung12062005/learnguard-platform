@@ -1,6 +1,6 @@
 # Báo cáo Kiểm toán Định nghĩa Hoàn thành — LearnGuard (Definition of Done Audit)
 
-> **Ngày kiểm toán:** 2026-11-23
+> **Ngày kiểm toán:** 2026-11-23 (bảng tổng hợp §1 cập nhật số lượng ngày 2026-12-08 theo `backlog.csv`; bằng chứng kiểm thử giữ nguyên của ngày 2026-11-23, chưa chạy lại)
 > **Nguồn đối chiếu duy nhất:** [backlog.csv](backlog.csv) · [00-workflow.md](../00-workflow.md) §4 · [test-strategy-and-gates.md](../06-testing/test-strategy-and-gates.md).
 > **Nhãn phán quyết:** `PASS` (`Done`, đã có bằng chứng kiểm chứng thật) · `IN PROGRESS` (đang thực thi trên phần lõi) · `TODO` (đã xác minh gap & phân công trong Sprint 1–2).
 
@@ -10,11 +10,11 @@
 
 | Nhóm Phụ trách | Tổng Task | `PASS` (`Done`) | `IN PROGRESS` | `TODO` | Tổng Giờ (Còn lại) | Bằng chứng Kiểm thử Đã Xác minh |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **`MLOPS`** (`learnguard-platform` `e9f9c81`) | **23** | **20** | **0** | **3** (`OPS-06`, `OPS-07`, `OPS-08`) | **84h** (12h) | Commit `e9f9c81`: 4/4 GitHub Actions workflows **GREEN**, 3 GHCR `@sha256` digests ghim trong `deploy/releases/prod.yaml`, `pytest` 6 passed, `ruff` 0 errors, `bash -n` & `--dry-run` pass, chuẩn hóa docs `00-*..06-*` (`ARC-05` & `CICD-05` `PASS`). |
-| **`SWE1`** (`BE-MLOPS` `a2bae92`) | **14** | **7** | **1** (`BE-08`) | **6** (`BE-09`..`BE-14`) | **50h** (24h) | 9 test suites (`test_app`, `test_predictions_api`, `test_briefs`, `test_chat`, `test_evaluations_api`, `test_audit_logs_api`, `test_llm`, `test_ml_predictions`, `test_student_keys`) pass. Đã xác minh gap thật tại `api/auth.py`, `observability.py`, `repository.py:582`, `app.py:206`, `services/briefs.py`. |
-| **`SWE2`** (`FE-MLOPS` `0f70e14`) | **13** | **8** | **1** (`FE-09`) | **4** (`FE-10`..`FE-13`) | **46h** (20h) | `npm run build` (`tsc --noEmit && vite build`) & `tests/test-chat.ts` pass. Đã xác minh gap thật tại `src/api/index.ts:82`, `AdvisorDashboardPage.tsx:51-65`, `StudentDetailPage.tsx`, `EvaluationsPage.tsx:24`. |
-| **`AIE`** (`Data-ML-MLOPS` `72c96cd` & LLM) | **14** | **10** | **1** (`ML-11`) | **3** (`ML-12`, `AI-06`, `AI-07`) | **50h** (16h) | `pytest tests/ -q`: **163 passed, 8 skipped**; `verify-release` (`0.810348`, `2014J` `forbidden_prior_consumed`). Đã xác minh gap tại `ml_gate.py:42` (`gender`-only), challenger trên `2014B`, human calibration + red-team, value benchmark. |
-| **Toàn Dự án** | **64** | **45** | **3** | **16** | **230h** (**72h**) | 3 repo app giữ `git status` sạch; mọi đường dẫn & số liệu khớp `backlog.csv` 100%. |
+| **`MLOPS`** (`learnguard-platform` `e9f9c81`) | **24** | **20** | **1** (`OPS-06`) | **2** (`OPS-07`, `GAP-P1`) | **84h** (8h) | Commit `e9f9c81`: 4/4 GitHub Actions workflows **GREEN**, 3 GHCR `@sha256` digests ghim trong `deploy/releases/prod.yaml`, `pytest` 6 passed, `ruff` 0 errors, `bash -n` & `--dry-run` pass, chuẩn hóa docs `00-*..06-*` (`ARC-05` & `CICD-05` `PASS`). |
+| **`SWE1`** (`BE-MLOPS` `a2bae92`) | **23** | **9** | **3** (`BE-09`, `BE-11`, `BE-14`) | **11** (`BE-12`, `BE-13`, `GAP-X1`, `GAP-A1`, `GAP-A2`, `GAP-A3`, `GAP-E1`, `GAP-E2`, `GAP-E3`, `GAP-E4`, `GAP-F6`) | **50h** (16h) | 9 test suites (`test_app`, `test_predictions_api`, `test_briefs`, `test_chat`, `test_evaluations_api`, `test_audit_logs_api`, `test_llm`, `test_ml_predictions`, `test_student_keys`) pass. Đã xác minh gap thật tại `api/auth.py`, `observability.py`, `repository.py:582`, `app.py:206`, `services/briefs.py`. |
+| **`SWE2`** (`FE-MLOPS` `0f70e14`) | **14** | **9** | **1** (`FE-13`) | **4** (`FE-10`, `FE-11`, `FE-12`, `GAP-F1`) | **46h** (16h) | `npm run build` (`tsc --noEmit && vite build`) & `tests/test-chat.ts` pass. Đã xác minh gap thật tại `src/api/index.ts:82`, `AdvisorDashboardPage.tsx:51-65`, `StudentDetailPage.tsx`, `EvaluationsPage.tsx:24`. |
+| **`AIE`** (`Data-ML-MLOPS` `72c96cd` & LLM) | **16** | **10** | **1** (`ML-11`) | **5** (`ML-12`, `AI-06`, `AI-07`, `GAP-F5`, `GAP-XGB`) | **50h** (16h) | `pytest tests/ -q`: **163 passed, 8 skipped**; `verify-release` (`0.810348`, `2014J` `forbidden_prior_consumed`). Đã xác minh gap tại `ml_gate.py:42` (`gender`-only), challenger trên `2014B`, human calibration + red-team, value benchmark. |
+| **Toàn Dự án** | **77** | **48** | **6** | **22** | **230h** (**56h**) | 3 repo app giữ `git status` sạch; mọi đường dẫn & số liệu khớp `backlog.csv` 100%. |
 
 ---
 

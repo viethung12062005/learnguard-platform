@@ -58,7 +58,7 @@ update_env_var() {
 }
 
 if [[ "${DRY_RUN}" == "true" ]]; then
-  log "[DRY-RUN] Would load previous digests from ${LAST_GOOD_FILE}, update ${ENV_FILE}, and run docker compose up -d api frontend"
+  log "[DRY-RUN] Would load previous digests from ${LAST_GOOD_FILE}, update ${ENV_FILE}, and run docker compose up -d --no-deps api frontend"
   exit 0
 fi
 
@@ -109,7 +109,11 @@ fi
 if [[ "${DEMO_ON}" == "true" ]]; then
   COMPOSE_CMD+=(-f "${COMPOSE_DIR}/docker-compose.demo-stream.yml" -f "${COMPOSE_DIR}/docker-compose.demo-airflow.yml" --profile demo)
 fi
-"${COMPOSE_CMD[@]}" up -d api frontend
+# Never re-run db-migrate on rollback: the previous image does not know the revisions the newer
+# release applied, so `alembic upgrade head` fails and the API would stay down. Migrations are not
+# reverted; the previous API runs on the newer schema.
+"${COMPOSE_CMD[@]}" up -d --no-recreate postgres
+"${COMPOSE_CMD[@]}" up -d --no-deps api frontend
 
 log "Waiting for rolled-back containers to report healthy..."
 HEALTHY=false

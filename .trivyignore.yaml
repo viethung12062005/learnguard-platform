@@ -1,0 +1,4 @@
+vulnerabilities:
+  - id: CVE-2026-38754
+    expired_at: 2026-12-24
+    statement: Alpine v3.24 aarch64 mirror has not yet published busybox 1.37.0-r33; nginx:alpine only serves static SPA + nginx proxy.

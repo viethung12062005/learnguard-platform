@@ -2,11 +2,11 @@
 
 > **Vai trò:** Chủ sở hữu `learnguard-platform`, Kiến trúc sư hệ thống (Solution Architect), Quản trị CI/CD & Động cơ Drift/Retraining.
 > **Kho mã nguồn chính:** `learnguard-platform` (toàn quyền) + Quản trị nhánh `main` và PR Review trên cả 4 repo.
-> **Chiến lược Cloud-Portable (Deploy-Where-Available):** `OPS-06` (DigitalOcean Droplet VM — Option B) và `OPS-08` (Azure PaaS — Option A) là **hai phương án hạ tầng thay thế tương đương**. Nhóm duy trì IaC & CI/CD sẵn sàng cho cả hai, và triển khai live lên **nhà cung cấp cloud nào hiện khả dụng** (không chạy hay trả phí song song cả hai cloud cùng lúc).
+> **Cloud đang chạy (2026-12-08):** production chạy trên **OCI**. `OPS-06` được chuyển sang track OCI; `OPS-08` (Azure PaaS parity) đã đóng, không thực hiện. IaC DigitalOcean và Azure vẫn nằm trong repo.
 
 **Định nghĩa Hoàn thành (DoD):** Script pass `bash -n` & `--dry-run`, Python pass `ruff check` & `pytest`, YAML pass `yaml.safe_load`, Terraform pass `validate` & `check_plan.py`, không lộ secret, có runbook và bằng chứng ghi trong [dod-audit.md](../dod-audit.md).
 
-Tổng cộng (**khớp 100% [backlog.csv](../backlog.csv)**): **23 tasks (84 giờ)**. Đã hoàn thành: **20 tasks (`☑`, 72 giờ)** · Đang làm: **0 tasks** · Cần làm tiếp: **3 tasks (`☐`, 12 giờ)**.
+Tổng cộng (**khớp 100% [backlog.csv](../backlog.csv)**): **24 tasks (84 giờ đã ước lượng; 1 task GAP-02 chưa ước lượng giờ)**. Đã hoàn thành: **20 tasks (`☑`, 72 giờ)** · Đang làm: **1 tasks (`◐`, 4 giờ)** · Cần làm tiếp: **2 tasks (`☐`, 4 giờ đã ước lượng)** · Đã đóng không làm: **1 task (`✕`)**.
 
 ---
 
@@ -27,7 +27,7 @@ Tổng cộng (**khớp 100% [backlog.csv](../backlog.csv)**): **23 tasks (84 gi
 | ✓ | ID | Công việc (Work) | Điều kiện hoàn thành (Done when) | Giờ | Phụ thuộc | Story / Req |
 | :---: | :--- | :--- | :--- | :---: | :--- | :--- |
 | ☑ | `OPS-01` | Xây dựng Multi-stage Dockerfiles (`Dockerfile.api`, `Dockerfile.ml`, `Dockerfile.fe`) & `nginx.fe.conf` | Cả 3 image chạy non-root (`UID 10001`), có `HEALTHCHECK`, Nginx rate-limit `20r/s`, SPA fallback và đủ 5 security headers ở mọi `location`. | 4 | `ARC-02` | `ENABLER` / `NFR-SEC1` |
-| ☑ | `OPS-02` | Thiết lập `init-db.sh` & `roles.sql` phân tách 2 role PostgreSQL (`lg_api` vs `lg_ml_writer`) | `ml_predictions` có `features_json`; `lg_ml_writer` sở hữu `ml_predictions`; `lg_api` chỉ `SELECT` trên `ml_predictions` và nhận `ALTER DEFAULT PRIVILEGES`. | 4 | `ARC-02` | `US-12` / `FR-09` |
+| ☑ | `OPS-02` | Thiết lập `init-db.sh` & `roles.sql` phân tách 2 role PostgreSQL (`lg_api` vs `lg_ml_writer`) | `ml_predictions` có `features_json`; `lg_ml_writer` sở hữu `ml_predictions`; `lg_api` `SELECT` trên `ml_predictions` (từ GAP-P1 thêm `UPDATE` cột chấm điểm cho rescore) và nhận `ALTER DEFAULT PRIVILEGES`. | 4 | `ARC-02` | `US-12` / `FR-09` |
 | ☑ | `OPS-03` | Cấu hình `docker-compose.prod.yml` & `docker-compose.staging.yml` với 2 mạng cô lập | `lg_frontend_net` tách biệt khỏi `lg_backend_net` (`internal: true`); PostgreSQL không mở cổng host; chia sẻ volume `evaluations` & `oulad`. | 4 | `OPS-01`, `OPS-02` | `ENABLER` / `NFR-SEC1` |
 | ☑ | `OPS-04` | Viết Terraform DigitalOcean (`infra/digitalocean/`) & script `bootstrap-vm.sh` | Tạo VPC, Droplet Ubuntu 24.04, Cloud Firewall, tự động format/mount Block Storage Volume vào `/opt/learnguard/data`, cài systemd timer. | 4 | `ARC-02` | `ENABLER` / `NFR-OPS1` |
 | ☑ | `OPS-05` | Xây dựng bộ script CD, Backup/Restore & Auto-Rollback | `deploy-do.sh`, `smoke-test.sh`, `rollback-do.sh`, `backup-db.sh`, `restore-db.sh` pass `bash -n` và `--dry-run`; auto-rollback khi smoke fail. | 6 | `OPS-03` | `ENABLER` / `NFR-OPS1` |
@@ -55,6 +55,16 @@ Tổng cộng (**khớp 100% [backlog.csv](../backlog.csv)**): **23 tasks (84 gi
 | ☑ | `CICD-03` | Thiết lập `cd-digitalocean-prod.yml` & `mlops-drift-retrain.yml` | Step `check_vm` hợp lệ, safe stdin docker login, simulation artifacts upload & SSH deploy. | 2 | `CICD-01`, `CICD-02` | `ENABLER` / `NFR-OPS1` |
 | ☑ | `CICD-04` | Viết 3 Runbooks Vận hành Production | `deploy-digitalocean.md`, `incident-and-rollback.md`, `drift-and-retraining-runbook.md` khớp CLI & kiến trúc. | 2 | `CICD-03` | `ENABLER` / `NFR-OPS1` |
 | ☑ | `CICD-05` | Push `learnguard-platform` & Xác minh Live GitHub Actions Workflows | Đã xác minh tại commit `e9f9c81`: **4/4 GitHub Actions workflows GREEN** & 3 digest `@sha256` GHCR ghim trong `prod.yaml`. | 2 | `CICD-04` | `ENABLER` / `NFR-OPS1` |
-| ☐ | `OPS-06` | **Option B — DigitalOcean VM Live Deployment & Smoke Test (Deploy-Where-Available)** | Khi chọn track DigitalOcean: provision Droplet VM, nạp GitHub Environment `production` secrets (`DO_HOST`/`DO_SSH_KEY`), chạy `cd-digitalocean-prod.yml` và `smoke-test.sh` pass 100%. | 4 | `CICD-05` | `ENABLER` / `NFR-OPS1` |
+| ◐ | `OPS-06` | **OCI A1 VM Live Deployment & Smoke Test** (chuyển từ DigitalOcean) | Production chạy trên OCI qua pipeline release OCI và có biên bản `smoke-test.sh` đạt (chưa kiểm chứng trong đợt cập nhật này). | 4 | `CICD-05` | `ENABLER` / `NFR-OPS1` |
 | ☐ | `OPS-07` | **Diễn tập Safeguard, Fault-Injection, DB Restore & Model Rollback (GameDay Drills)** | Thực hiện trên môi trường cloud live đã chọn (DO VM hoặc Azure): kiểm chứng rollback container (`<= 60s`), `retrain_pipeline.py --mode rollback`, `restore-db.sh` và ghi biên bản vào `docs/06-testing/`. | 4 | `OPS-06` | `US-11` / `FR-08` |
-| ☐ | `OPS-08` | **Option A — Azure PaaS Parity & Guardrail Verification (Deploy-Where-Available)** | Duy trì khả năng triển khai sang Azure Container Apps: `infra/env/dev` pass `terraform validate` / `terraform plan` + `check_plan.py` (tuân thủ [AZURE_CONSTRAINTS.md](../../memory/AZURE_CONSTRAINTS.md), **0 `azurerm_role_assignment`**) và đồng bộ `cd-dev-*.yml`. | 4 | `CICD-05` | `ENABLER` / `NFR-OPS1` |
+| ✕ | `OPS-08` | **(Đã đóng: OCI là track live)** **Option A — Azure PaaS Parity & Guardrail Verification (Deploy-Where-Available)** | Duy trì khả năng triển khai sang Azure Container Apps: `infra/env/dev` pass `terraform validate` / `terraform plan` + `check_plan.py` (tuân thủ [AZURE_CONSTRAINTS.md](../../memory/AZURE_CONSTRAINTS.md), **0 `azurerm_role_assignment`**) và đồng bộ `cd-dev-*.yml`. | 4 | `CICD-05` | `ENABLER` / `NFR-OPS1` |
+
+---
+
+## GAP-02 — Bổ sung sau phân tích khoảng trống (2026-12-08)
+
+Chưa ước lượng giờ. Trạng thái chỉ đổi sau khi đã merge và kiểm chứng.
+
+| ✓ | ID | Công việc (Work) | Điều kiện hoàn thành (Done when) | Giờ | Phụ thuộc | Story / Req |
+| :---: | :--- | :--- | :--- | :---: | :--- | :--- |
+| ☐ | `GAP-P1` | Đưa mã rescore ML và artifact vào môi trường triển khai | Image API chứa mã ML đúng commit ghim trong venv riêng, đặt `ML_RESCORE_*`/`MONITORING_*`, artifact chỉ đọc; xem trước và xác nhận rescore chạy được trên stack đã triển khai. | chưa ước lượng | `OPS-03` | `ENABLER` / `NFR-OPS1` |

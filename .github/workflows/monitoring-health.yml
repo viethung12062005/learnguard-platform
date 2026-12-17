@@ -1,0 +1,92 @@
+# Weekly read-only check that production answers and that the daily monitoring report is fresh.
+# No secrets, no deployment environment, no writes: it only issues HTTPS GET requests to the
+# URL in the repository variable PROD_BASE_URL (for example https://161-118-219-146.sslip.io).
+# Without PROD_BASE_URL it does nothing except print a notice.
+name: Monitoring health (read-only)
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: monitoring-health
+  cancel-in-progress: true
+jobs:
+  check:
+    name: Production health and monitoring freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROD_BASE_URL: ${{ vars.PROD_BASE_URL }}
+    steps:
+      - name: Skip when PROD_BASE_URL is not set
+        if: env.PROD_BASE_URL == ''
+        run: |
+          echo "::notice title=Monitoring health skipped::Repository variable PROD_BASE_URL is not set; nothing was checked."
+          echo "Monitoring health: skipped (PROD_BASE_URL is not set)." >> "$GITHUB_STEP_SUMMARY"
+      - name: Check /healthz and report freshness
+        if: env.PROD_BASE_URL != ''
+        shell: python
+        run: |
+          import json, os, re, sys, urllib.error, urllib.request
+          from datetime import datetime, timezone
+
+          MAX_AGE_HOURS = 36
+          base = os.environ["PROD_BASE_URL"].strip().rstrip("/")
+          if not re.fullmatch(r"https://[A-Za-z0-9.-]+(:[0-9]+)?", base):
+              sys.exit("::error::PROD_BASE_URL must look like https://host[:port] (no path, https only)")
+
+          def get(path):
+              try:
+                  with urllib.request.urlopen(base + path, timeout=20) as response:
+                      return response.status, response.read(65536).decode("utf-8", "replace")
+              except urllib.error.HTTPError as error:
+                  return error.code, ""
+              except (urllib.error.URLError, TimeoutError, OSError) as error:
+                  return None, str(error)
+
+          lines, failed = [], False
+          status, body = get("/healthz")
+          if status != 200:
+              failed = True
+              lines.append(f"- /healthz: FAILED ({status if status else 'unreachable'})")
+              print(f"::error title=Production unreachable::{base}/healthz returned {status if status else body[:120]}")
+          else:
+              lines.append("- /healthz: ok")
+
+          # /monitoring/status is only usable here when it answers without credentials.
+          status, body = get("/monitoring/status")
+          if status == 200:
+              try:
+                  payload = json.loads(body)
+              except ValueError:
+                  payload = None
+              stamp = None
+              if isinstance(payload, dict):
+                  for key in ("generated_at", "report_generated_at", "last_report_at", "updated_at", "last_run_at"):
+                      if isinstance(payload.get(key), str):
+                          stamp = payload[key]
+                          break
+              if stamp is None:
+                  lines.append("- monitoring report age: not checked (no timestamp field in /monitoring/status)")
+              else:
+                  moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+                  if moment.tzinfo is None:
+                      moment = moment.replace(tzinfo=timezone.utc)
+                  age = (datetime.now(timezone.utc) - moment).total_seconds() / 3600
+                  if age > MAX_AGE_HOURS:
+                      failed = True
+                      lines.append(f"- monitoring report: STALE ({age:.1f} h old, limit {MAX_AGE_HOURS} h)")
+                      print(f"::error title=Monitoring report stale::last report is {age:.1f} h old (limit {MAX_AGE_HOURS} h)")
+                  else:
+                      lines.append(f"- monitoring report: fresh ({age:.1f} h old)")
+          elif status in (401, 403):
+              lines.append("- monitoring report age: not checked (/monitoring/status needs credentials; this workflow holds none)")
+          else:
+              lines.append(f"- monitoring report age: not checked (/monitoring/status returned {status if status else 'no answer'})")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("## Monitoring health\n" + "\n".join(lines) + "\n")
+          print("\n".join(lines))
+          sys.exit(1 if failed else 0)

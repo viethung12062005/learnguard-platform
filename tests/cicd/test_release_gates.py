@@ -55,6 +55,7 @@ class DeployScriptTest(unittest.TestCase):
         executable(scripts / "smoke-test.sh", "#!/usr/bin/env bash\nexit 0\n")
         executable(self.tmp / "bin" / "docker", DOCKER_STUB)
         (self.compose / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
+        (self.compose / "init-db.sh").write_text("", encoding="utf-8")  # fed to postgres on stdin
         self.env_file = self.compose / ".env"
         self.env_file.write_text(
             f"LG_API_IMAGE={OLD}\nLG_FE_IMAGE={OLD}\nLG_ML_IMAGE={OLD}\nJWT_SECRET={JWT}\n",
@@ -234,6 +235,7 @@ class RunDeployRestoreTest(unittest.TestCase):
         self.units = self.tmp / "units"
         self.units.mkdir()
         (self.compose / "docker-compose.prod.yml").write_text("services: {}\n", encoding="utf-8")
+        (self.compose / "init-db.sh").write_text("", encoding="utf-8")  # fed to postgres on stdin
         self.env_file = self.compose / ".env"
         self.last_good = self.compose / "last_good_release.env"
 
@@ -453,7 +455,7 @@ class ManualDeployGateTest(unittest.TestCase):
 
     def test_manual_dispatch_is_tested_and_takes_no_images(self) -> None:
         inputs = self.workflow[True]["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"manifest_commit", "dry_run"})
+        self.assertEqual(set(inputs), {"manifest_commit", "dry_run", "install_monitoring"})
         jobs = self.workflow["jobs"]
         self.assertEqual(jobs["platform-tests"]["uses"], "./.github/workflows/ci-platform.yml")
         self.assertEqual(jobs["platform-tests"]["if"], "inputs.api_image == ''")

@@ -11,8 +11,11 @@ services:
     build:
       context: ../../../BE-MLOPS
       dockerfile: ../learnguard-platform/deploy/docker/Dockerfile.api
+      additional_contexts:
+        ml: ../../../Data-ML-MLOPS
     environment:
       CORS_ORIGINS: "http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173"
+      CURRENT_PRESENTATION: ${CURRENT_PRESENTATION:-2014B}
     mem_limit: 512m
     cpus: 0.75
 

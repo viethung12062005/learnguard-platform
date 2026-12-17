@@ -161,6 +161,12 @@ from deploy.ml.drift_monitor import (
     publish_drift_report,
 )
 from deploy.ml.mlflow_tracking import publish_tracking, write_run_history
+from deploy.ml.serving_links import (
+    copy_canonical_snapshot,
+    publish_evaluation_report,
+    publish_monitoring_report,
+    publish_serving_links,
+)
 from deploy.ml.xgboost_release import (
     APPROVAL_ID_ENV,
     APPROVER_ENV,
@@ -229,6 +235,60 @@ _RUN_OUTCOMES = {
 
 def _log(msg: str) -> None:
     print(f"[retrain-pipeline] {msg}", flush=True)
+
+
+def _publish_serving(artifacts: Path, release_entry: dict[str, Any], snapshot: Path | str) -> None:
+    """The API's rescore paths are secondary: a failure never changes the pipeline result."""
+    try:
+        publish_serving_links(artifacts, release_entry, snapshot)
+    except (OSError, KeyError) as exc:
+        _log(f"WARNING: Serving paths were not published ({type(exc).__name__}); rescore is unavailable")
+
+
+def _publish_report(artifacts: Path, source: Path, name: str) -> None:
+    try:
+        publish_monitoring_report(artifacts, source, name)
+    except OSError as exc:
+        _log(f"WARNING: Monitoring copy of {name} was not published ({type(exc).__name__})")
+
+
+def _publish_model_card(artifacts: Path, release_entry: dict[str, Any]) -> None:
+    try:
+        publish_evaluation_report(artifacts, release_entry)
+    except OSError as exc:
+        _log(f"WARNING: Model evaluation report was not published ({type(exc).__name__})")
+
+
+def _publish_trajectory(
+    artifacts: Path,
+    ingestion_dir: Path,
+    run_id: str,
+    scoring_report: ScoringReport,
+    pg_dsn: str | None,
+) -> None:
+    """F5 risk trajectory for the dashboard. It never changes predictions and never stops the run."""
+    dsn = pg_dsn or os.environ.get("LEARNGUARD_PG_DSN", "")
+    if not dsn or scoring_report.status != "ok" or not scoring_report.database_write_allowed:
+        return
+    try:
+        from learnguard.ml.trajectory import TrajectoryStore, run_trajectory
+    except ImportError:
+        _log("Risk trajectory skipped: the pinned ML package does not provide it")
+        return
+    try:
+        result = run_trajectory(
+            ingestion_dir, artifacts, run_id, day27_predictions=scoring_report.output_path
+        )
+        # No ensure_schema(): the backend migration owns the table, and creating it here first
+        # would make that migration fail.
+        store = TrajectoryStore(dsn)
+        try:
+            rows = store.write(pd.read_parquet(result.rows_path))
+        finally:
+            store.close()
+        _log(f"Risk trajectory published: {rows} rows")
+    except Exception as exc:  # noqa: BLE001 - optional dashboard data
+        _log(f"WARNING: Risk trajectory was not published ({type(exc).__name__}: {exc})")
 
 
 def get_active_release_pointer_path(artifacts_dir: Path | str) -> Path:
@@ -905,14 +965,15 @@ def rollback_active_release(
     scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
 
     # Restore the canonical snapshot of the rolled-back Champion
-    canonical_snapshot_dir = artifacts / "feature_snapshot_m2"
-    canonical_snapshot_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(target_snap, canonical_snapshot_dir / "snapshot.parquet")
-    target_ledger = target_snap.parent / f"{target_snap.stem}.ledger.json"
-    if target_ledger.is_file():
-        shutil.copy2(target_ledger, canonical_snapshot_dir / "snapshot.ledger.json")
+    copy_canonical_snapshot(
+        target_snap,
+        target_snap.parent / f"{target_snap.stem}.ledger.json",
+        artifacts / "feature_snapshot_m2",
+    )
 
     update_active_release_pointer(artifacts, resolved_target)
+    _publish_serving(artifacts, resolved_target, target_snap)
+    _publish_model_card(artifacts, resolved_target)
 
     _log(
         f"Rolled back active release from {current_rel.get('release_id')} -> "
@@ -1163,6 +1224,7 @@ def _run_continual_pipeline(
         emitted.drift_report = drift_report
         drift_report_dir = publish_drift_report(artifacts, drift_report)
         emitted.drift_dir = drift_report_dir
+        _publish_report(artifacts, drift_report_dir / "drift_report.json", "drift_report.json")
         _log(
             f"DriftMonitor decision={drift_report.decision} "
             f"action={drift_report.recommended_action} max_psi={drift_report.max_psi:.4f}"
@@ -1254,6 +1316,8 @@ def _run_continual_pipeline(
             snap.snapshot_path, champion_release, batch_output, run_id=run_id
         )
         scoring_rep = _maybe_write_to_database(scoring_rep, run_id, pg_dsn)
+        _publish_serving(artifacts, champion_release, snap.snapshot_path)
+        _publish_trajectory(artifacts, ingestion_dir, run_id, scoring_rep, pg_dsn)
         return 0, PipelineExecutionReport(
             status="ok",
             run_id=run_id,
@@ -1436,6 +1500,7 @@ def _run_continual_pipeline(
         artifacts, run_id, [data_card, ml_card, behavioral_card]
     )
     emitted.evaluation_dir = eval_dir
+    _publish_report(artifacts, eval_dir / "eval_behavioral.json", "eval_behavioral.json")
     gate_summaries = {
         "data": data_card.summary(),
         "ml": ml_card.summary(),
@@ -1520,14 +1585,13 @@ def _run_continual_pipeline(
     # Step 9: Promote only after scoring succeeded; a failure above keeps the incumbent.
     update_active_release_pointer(artifacts, release_entry)
     emitted.promoted = True
+    _publish_serving(artifacts, release_entry, snap.snapshot_path)
+    _publish_model_card(artifacts, release_entry)
+    _publish_trajectory(artifacts, ingestion_dir, run_id, scoring_rep, pg_dsn)
     updated_pointer = load_active_release_pointer(artifacts) or {}
 
     # Update canonical feature_snapshot_m2 copy for downstream consumers
-    canonical_snapshot_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(snap.snapshot_path, canonical_snapshot_dir / "snapshot.parquet")
-    shutil.copy2(
-        snap.ledger_path, canonical_snapshot_dir / "snapshot.ledger.json"
-    )
+    copy_canonical_snapshot(snap.snapshot_path, snap.ledger_path, canonical_snapshot_dir)
 
     outcome = "BOOTSTRAPPED_CHAMPION" if is_cold_start else "PROMOTE_CHALLENGER"
     _log(

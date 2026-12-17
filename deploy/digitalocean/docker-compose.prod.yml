@@ -81,6 +81,9 @@ services:
       LEARNGUARD_PG_DSN: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
       # Makes the backend refuse to start with AUTH_REQUIRED=false.
       APP_ENV: production
+      # Serving term advisors work on, and automatic assignment of new students to advisors.
+      CURRENT_PRESENTATION: ${CURRENT_PRESENTATION:-2014B}
+      AUTO_ASSIGNMENT_ENABLED: ${AUTO_ASSIGNMENT_ENABLED:-true}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
@@ -105,6 +108,26 @@ services:
       LLM_REASONING_TOKEN_RESERVE: ${LLM_REASONING_TOKEN_RESERVE:-0}
       EVALUATIONS_DIR: /mnt/data/artifacts/evaluations
       OULAD_DATA_DIR: /mnt/data/oulad
+      # Work board demo clock lets an admin move the board day forward. Pinned OFF in production
+      # on purpose: it is not read from .env.
+      DEMO_CLOCK: "false"
+      # POST /predictions/{...}/rescore runs the ML code shipped in the image on paths the ML pipeline
+      # publishes under artifacts/serving (deploy/ml/serving_links.py). No champion yet: HTTP 503.
+      ML_REPO_DIR: /opt/learnguard-ml
+      ML_RESCORE_PYTHON: /opt/ml-venv/bin/python
+      ML_RESCORE_SNAPSHOT: /mnt/data/artifacts/serving/scoring/snapshot.parquet
+      ML_RESCORE_TRAINING_SNAPSHOT: /mnt/data/artifacts/serving/training/snapshot.parquet
+      ML_RESCORE_MODEL_DIR: /mnt/data/artifacts/serving/model
+      ML_RESCORE_PREPROCESSING_DIR: /mnt/data/artifacts/serving/preprocessing
+      # ML_REPO_DIR alone would also enable POST /evaluations/run, which cannot work here.
+      ML_EVAL_LEARNGUARD_BIN: /opt/learnguard-ml/evaluation-disabled
+      # GET /monitoring/status and /model-card; a missing file is reported as not available.
+      MONITORING_ACTIVE_RELEASE: ${MONITORING_ACTIVE_RELEASE:-/mnt/data/artifacts/model-releases/active_release.json}
+      MONITORING_DRIFT_REPORT: ${MONITORING_DRIFT_REPORT:-/mnt/data/artifacts/monitoring/drift_report.json}
+      MONITORING_BEHAVIORAL_REPORT: ${MONITORING_BEHAVIORAL_REPORT:-/mnt/data/artifacts/monitoring/eval_behavioral.json}
+      MONITORING_EVALUATION_REPORT: ${MONITORING_EVALUATION_REPORT:-/mnt/data/artifacts/monitoring/evaluation_report.json}
+      # Written by scripts/cd/feedback-report.sh, run by hand; a backend without the report ignores it.
+      MONITORING_FEEDBACK_REPORT: ${MONITORING_FEEDBACK_REPORT:-/mnt/data/artifacts/monitoring/feedback_report.json}
     volumes:
       - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts/evaluations:/mnt/data/artifacts/evaluations:ro
       - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts:/mnt/data/artifacts:ro

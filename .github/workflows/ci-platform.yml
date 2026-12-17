@@ -51,6 +51,17 @@ jobs:
           fi
           bash -n scripts/oci/ml-incident-vm.sh
 
+      - name: Monitoring scripts and systemd units (bash -n, ShellCheck, systemd-analyze)
+        run: |
+          # scripts/cd/*.sh above already covers scripts/cd/monitoring-daily.sh.
+          for script in scripts/cd/monitoring-daily.sh scripts/cd/verify-systemd-units.sh \
+                        scripts/oci/install-monitoring-timer.sh scripts/oci/verify-monitoring-timer.sh; do
+            echo "Checking: ${script}"
+            bash -n "${script}"
+            if command -v shellcheck >/dev/null 2>&1; then shellcheck -x "${script}"; fi
+          done
+          bash scripts/cd/verify-systemd-units.sh deploy/oci/systemd
+
       - name: Run Ruff lint on MLOps orchestrator and platform test suite
         run: |
           ruff check deploy/ml tests

@@ -498,6 +498,29 @@ def _check_abstention_and_uncertainty_routing() -> GateCheck:
     )
 
 
+def _write_model_reports(
+    staging: Path, scorecards: list[Scorecard | BehavioralScorecard],
+) -> dict[str, str]:
+    """Add the model-card report of the ML card, when the pinned ML package can build one."""
+    try:
+        from learnguard.evaluation.model_report import (
+            REPORT_FILENAME,
+            build_model_evaluation_report,
+        )
+    except ImportError:
+        return {}
+    reports: dict[str, str] = {}
+    for card in scorecards:
+        report = build_model_evaluation_report(card.to_dict()) if card.subject == "ml" else None
+        if report is not None:
+            path = staging / REPORT_FILENAME
+            path.write_text(
+                strict_json_dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            reports[path.name] = _file_hash(path)
+    return reports
+
+
 def publish_all_evaluation_scorecards(
     artifacts_dir: Path | str,
     run_id: str,
@@ -540,6 +563,7 @@ def publish_all_evaluation_scorecards(
             )
             files[path.name] = _file_hash(path)
 
+        reports = _write_model_reports(staging, scorecards)
         manifest = {
             "schema_version": EVAL_SCHEMA_VERSION,
             "run_id": run_id,
@@ -547,6 +571,8 @@ def publish_all_evaluation_scorecards(
             "scorecards": files,
             "created_at": datetime.now(UTC).isoformat(),
         }
+        if reports:
+            manifest["reports"] = reports
         manifest_path = staging / MANIFEST_FILENAME
         manifest_path.write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
