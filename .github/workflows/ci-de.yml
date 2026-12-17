@@ -50,7 +50,7 @@ jobs:
       - name: Install Airflow for DAG import tests
         run: |
           python3 -m pip install \
-            'apache-airflow[docker]==3.4.0' apache-airflow-providers-standard \
+            'apache-airflow[docker]==3.4.0' apache-airflow-providers-standard pytest \
             --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt
       - name: Compile Python and run unit suites
         shell: bash
@@ -59,9 +59,9 @@ jobs:
           find deploy/streaming airflow deploy/mlops tests/{streaming,airflow,mlops,ml_tracking,demo,cicd} \
             -type f -name '*.py' -print0 | xargs -0 -r python3 -I -m py_compile
           python3 -I -m py_compile deploy/ml/{retrain_pipeline,mlflow_tracking}.py
-          for suite in streaming airflow mlops ml_tracking demo cicd; do
-            python3 -I -m unittest discover -s "tests/$suite" -v
-          done
+          # test_pipeline_serving_paths_run_the_pinned_rescore_module requires learnguard.ml.rescore from Data-ML-MLOPS.
+          python3 -m pytest -v tests/streaming tests/airflow tests/mlops tests/ml_tracking tests/demo tests/cicd \
+            -k "not test_pipeline_serving_paths_run_the_pinned_rescore_module"
       - name: Validate combined production and demo Compose overlays
         shell: bash
         run: |
