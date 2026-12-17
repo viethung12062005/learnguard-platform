@@ -81,6 +81,9 @@ services:
       LEARNGUARD_PG_DSN: postgresql://lg_api:${LG_API_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
       # Makes the backend refuse to start with AUTH_REQUIRED=false.
       APP_ENV: production
+      # Serving term advisors work on, and automatic assignment of new students to advisors.
+      CURRENT_PRESENTATION: ${CURRENT_PRESENTATION:-2014B}
+      AUTO_ASSIGNMENT_ENABLED: ${AUTO_ASSIGNMENT_ENABLED:-true}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
@@ -100,6 +103,9 @@ services:
       LLM_MAX_RETRIES: ${LLM_MAX_RETRIES:-1}
       LLM_MAX_INPUT_TOKENS: ${LLM_MAX_INPUT_TOKENS:-8000}
       LLM_MAX_OUTPUT_TOKENS: ${LLM_MAX_OUTPUT_TOKENS:-1000}
+      # Reasoning models (GLM-5.3-Flash) spend output tokens thinking before they answer.
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
+      LLM_REASONING_TOKEN_RESERVE: ${LLM_REASONING_TOKEN_RESERVE:-0}
       EVALUATIONS_DIR: /mnt/data/artifacts/evaluations
       OULAD_DATA_DIR: /mnt/data/oulad
       # Work board demo clock lets an admin move the board day forward. Pinned OFF in production
@@ -182,14 +188,14 @@ services:
       api:
         condition: service_healthy
     ports:
-      - "${HTTP_PORT:-80}:80"
+      - "${HTTP_PORT:-80}:8080"
       # Enable 443 port mapping via docker-compose.tls.yml when TLS certificates are provisioned
     volumes:
       - ../docker/nginx.fe.conf:/etc/nginx/conf.d/default.conf:ro
     networks:
       - lg_frontend_net
     healthcheck:
-      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:80/healthz | grep -q 'ok'"]
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/healthz | grep -q 'ok'"]
       interval: 15s
       timeout: 5s
       retries: 3
@@ -298,7 +304,8 @@ services:
       - no-new-privileges:true
 
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.49.1
+    # v0.55+ is needed for Docker's containerd image store; older releases report no named containers.
+    image: gcr.io/cadvisor/cadvisor:v0.55.1
     container_name: lg-cadvisor
     profiles:
       - observability
@@ -309,6 +316,7 @@ services:
       - /var/run:/var/run:ro
       - /sys:/sys:ro
       - /var/lib/docker/:/var/lib/docker:ro
+      - /var/lib/containerd/:/var/lib/containerd:ro
     networks:
       - lg_backend_net
     healthcheck:

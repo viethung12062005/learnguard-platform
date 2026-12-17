@@ -6,7 +6,7 @@ OULAD_DATA_DIR (containing studentInfo.csv). Uses the backend assignment service
 repeated runs preserve existing demo cases and reconcile new predictions.
 
 The demo advisors (covan.a/b/c) only get current students: people with at least
-one enrolment in CURRENT_PRESENTATION. People with none (2014B history only) go
+one enrolment in CURRENT_PRESENTATION. People with none (other terms only) who sit on a demo advisor go
 to the other advisor accounts, and a rerun moves them off the demo advisors.
 
 A second, separately marked step (``seed_extras``) fills the sections that would
@@ -99,7 +99,7 @@ BRIEF_SUPPORT = ["support_advisor_followup"]
 
 def current_term() -> str:
     """The term advisors work on, the same setting the API reads."""
-    return os.getenv("CURRENT_PRESENTATION", "2014J")
+    return os.getenv("CURRENT_PRESENTATION") or "2014B"
 
 
 def demo_accounts(predictions: int, cap: int) -> tuple[tuple[str, str, str], ...]:
@@ -113,7 +113,7 @@ def demo_accounts(predictions: int, cap: int) -> tuple[tuple[str, str, str], ...
 
 
 def assign_other_terms(session: Any, demo: set[int], others: list[int], term: str, cap: int) -> int:
-    """Give every person without a current enrolment to a non-demo advisor; return rows changed.
+    """Move assignments of people without a current enrolment off the demo advisors; return rows changed.
 
     A person with any current-term enrolment is a current student and is left as is: the API keeps
     all enrolments of one person with one advisor. Only automatic assignments (``assigned_by``
@@ -140,7 +140,8 @@ def assign_other_terms(session: Any, demo: set[int], others: list[int], term: st
         found = [rows[key] for key in keys if key in rows]
         if any(row.advisor_id in demo and row.assigned_by != row.advisor_id for row in found):
             continue
-        pending = [key for key in keys if key not in rows or rows[key].advisor_id in demo]
+        # Only move existing rows: the seed never creates assignments outside the current term.
+        pending = [key for key in keys if key in rows and rows[key].advisor_id in demo]
         if not pending:
             continue
         kept = Counter(row.advisor_id for row in found if row.advisor_id not in demo)
@@ -645,6 +646,9 @@ def seed_earlier_term(
     from learnguard_backend.db import entities as db
     from sqlalchemy import select
 
+    if EARLIER_TERM >= current_term():  # "2014B" < "2014J": codes sort by time
+        return {"outcomes": 0, "contacts": 0,
+                "warning": f"{EARLIER_TERM} is not earlier than the current term; skipped"}
     predictions = session.scalars(select(db.MLPrediction).where(
         db.MLPrediction.code_presentation == EARLIER_TERM
     ).order_by(db.MLPrediction.code_module, db.MLPrediction.student_key)).all()

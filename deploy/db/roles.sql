@@ -58,8 +58,10 @@ DO $gap$
 DECLARE
   tbl text;
 BEGIN
-  FOREACH tbl IN ARRAY ARRAY['prediction_rescores', 'advisor_assignments', 'interventions',
-                             'prediction_assessments'] LOOP
+  FOREACH tbl IN ARRAY ARRAY['prediction_rescores', 'support_cases', 'support_entries',
+                             'advisor_assignments', 'interventions', 'prediction_assessments',
+                             'student_person', 'assignment_settings',
+                             'work_item', 'work_item_event', 'work_board_state', 'demo_clock'] LOOP
     IF to_regclass('public.' || tbl) IS NOT NULL THEN
       EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO lg_api', tbl);
     END IF;

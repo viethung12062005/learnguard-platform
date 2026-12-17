@@ -129,20 +129,71 @@ docker compose --project-name learnguard-prod --env-file .env -f docker-compose.
 
 Expected: exit zero, and `ls /opt/learnguard/data/artifacts/serving/scoring/` lists `snapshot.display_facts.parquet`. The default mode may retrain when drift is detected. To undo a bad release, use the rollback steps above.
 
+### Production: advisor accounts and board activity
+
+Do not run the demo seed on production. The API assigns the `CURRENT_PRESENTATION` (2014B) students itself, at start and after a rescore: least loaded active advisor first, at most `max_students_per_advisor` each (default 300, admin setting), existing owners kept. Create the accounts **before** the first deploy that has this assignment; an account added after every student has an owner gets none.
+
+`scripts/ops/advisor_activity.py` runs on the VM as `lgops`. The deploy copies `scripts/` only while it runs, so before that deploy take the file from the VM's clone (`<sha>` is the commit to be deployed):
+
+```bash
+git -C /opt/learnguard/repo fetch origin
+git -C /opt/learnguard/repo show <sha>:scripts/ops/advisor_activity.py > /tmp/advisor_activity.py
+q() { docker exec lg-postgres psql -U lgadmin -d learnguard -tAc "$1"; }
+q "select email,role,active from users order by user_id"
+q "select count(*) from ml_predictions where code_presentation='2014B'"
+/opt/learnguard/scripts/cd/backup-db.sh
+python3 /tmp/advisor_activity.py accounts --create N
+```
+
+Choose `N` so that all advisors together can hold the count above (300 each), and deactivate or keep every other active advisor on purpose: each one gets a share. The accounts are `covan01@learnguard.vn` onwards. Their passwords are only in `/opt/learnguard/data/advisor-accounts` (mode 600); read it over SSH and give each person one line. `.app-accounts` and existing passwords are not touched, so later deploys and the smoke test are unaffected (`seed-users` skips existing accounts).
+
+Then deploy. After the API has started, record the activity (contacts, follow-ups, snoozes, a dismissal, done items on 13 students of each advisor):
+
+```bash
+python3 /opt/learnguard/scripts/ops/advisor_activity.py apply
+```
+
+Expected: one line per advisor with a non-zero assigned count, then `steps_run=` 13 times the number of advisors. Running it again prints `steps_run=0`. These records look real and are counted in reports; the list of what was created is in `/opt/learnguard/data/advisor-activity-manifest.json`. Keep that file.
+
+To remove them:
+
+```bash
+python3 /opt/learnguard/scripts/ops/advisor_activity.py remove --keep-accounts  # activity only
+python3 /opt/learnguard/scripts/ops/advisor_activity.py remove                  # and deactivate the covan accounts
+```
+
+Items that somebody changed afterwards are left as they are and listed. Audit log rows stay. A full removal frees the students of the deactivated accounts for the API to assign again, up to the capacity of the remaining advisors; students with a contact recorded by a person stay where they are until an administrator moves them.
+
+### Restore a backup
+
+`restore-db.sh` on top of the newer schema fails part way. Restore into an empty database, with the API and ML jobs stopped:
+
+```bash
+docker stop lg-api
+docker exec lg-postgres dropdb -U lgadmin --force learnguard
+docker exec lg-postgres createdb -U lgadmin learnguard
+/opt/learnguard/scripts/cd/restore-db.sh --file /opt/learnguard/data/backups/<file>.sql.gz
+```
+
+Everything written after the backup is lost. Then run `scripts/cd/rollback-do.sh` to start the previous release.
+
 ### Demo data (simulated records, demo stack only)
 
-`scripts/demo/seed_demo_data.py` creates five `@example.invalid` accounts (admin, three advisors, one manager), assignments (40, 25, 0), and back-dated contacts, deferrals and assessments. It writes straight to the database, because the API cannot back-date a record. It deletes nothing, does not touch students that already have advisor records, and a second run writes nothing. The records cannot be removed with the API role, so back up the database first (`scripts/cd/backup-db.sh`).
+`scripts/demo/seed_demo_data.py` creates `@example.invalid` accounts (an admin, a manager and at least 30 advisors), assigns current-term students across the active advisors, and adds back-dated contacts, deferrals and assessments. It writes straight to the database, because the API cannot back-date a record. It deletes nothing, does not touch students that already have advisor records, and a second run writes nothing. The records cannot be removed with the API role, so back up the database first (`scripts/cd/backup-db.sh`).
+
+The advisor term is `CURRENT_PRESENTATION` (2014B, the only term with advisor data; compose defaults to it). The seed creates assignments, board items and follow-ups for that term only, and skips the earlier-term results because no earlier term exists. On a demo stack, to give the students to the demo advisors and not to advisor accounts that already exist, set `AUTO_ASSIGNMENT_ENABLED=false` in `.env` before the deploy.
 
 The accounts include an administrator that can sign in on the public site: use a long random password and keep it in a password manager.
 
 ```bash
 read -rsp 'Demo account password: ' DEMO_ACCOUNT_PASSWORD && export DEMO_ACCOUNT_PASSWORD
+# The artifacts volume is read-only in lg-api: leave the release file to the ML pipeline.
 DEMO_SEED_CONFIRM=simulated-demo-data docker exec -i -e DEMO_SEED_CONFIRM -e DEMO_ACCOUNT_PASSWORD \
-  lg-api python - < /opt/learnguard/scripts/demo/seed_demo_data.py
+  -e MONITORING_ACTIVE_RELEASE= lg-api python - < /opt/learnguard/scripts/demo/seed_demo_data.py
 unset DEMO_ACCOUNT_PASSWORD
 ```
 
-Expected: `demo data: written`, the student keys chosen for SV01 to SV12 (keep them with the demo notes), an empty `warnings` list, and one `OULAD:` line with a non-zero count per presentation. A warning names a demo condition that the loaded predictions do not meet. An `OULAD: WARNING` line means `POST /outcomes/replay` cannot work: `studentInfo.csv` in `/opt/learnguard/data/oulad` is missing or does not match the predictions. Dates are relative to the seeding day, so seed on or just before the demo day.
+Expected: `demo data: written`, the student keys chosen for SV01 to SV12 (keep them with the demo notes), the warning `2014B is not earlier than the current term; skipped`, and one `OULAD:` line with a non-zero count per presentation. A warning names a demo condition that the loaded predictions do not meet. An `OULAD: WARNING` line means `POST /outcomes/replay` cannot work: `studentInfo.csv` in `/opt/learnguard/data/oulad` is missing or does not match the predictions. Dates are relative to the seeding day, so seed on or just before the demo day.
 
 ### Feedback report (by hand)
 

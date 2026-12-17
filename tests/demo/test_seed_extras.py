@@ -119,9 +119,10 @@ def _load(session, term: str, per_module: int) -> None:
 
 
 @pytest.fixture
-def seeded():
+def seeded(monkeypatch):
     from learnguard_backend.db import entities as db
 
+    monkeypatch.setenv("CURRENT_PRESENTATION", "2014J")  # 2014B is then the earlier term
     factory = _factory()
     with factory.begin() as session:
         for user_id, role in ((1, "admin"), (2, "advisor"), (3, "advisor")):
@@ -297,7 +298,7 @@ def test_demo_advisors_keep_current_students_and_reruns_converge() -> None:
         return {name: rows.get(key[2]) for name, key in keys.items()}
 
     with factory.begin() as session:
-        assert seed.assign_other_terms(session, demo, others, "2014J", 300) == 2  # "old", "new_old"
+        assert seed.assign_other_terms(session, demo, others, "2014J", 300) == 1  # "old"; a row is never created
         module, term, student = keys["past_only"]
         session.add(db.MLPrediction(
             code_module=module, code_presentation=term, student_key=student, split="test",
@@ -307,7 +308,7 @@ def test_demo_advisors_keep_current_students_and_reruns_converge() -> None:
         assert assign_unassigned(session, "2014J") == 3
     first = owners()
     assert first["current"] == 2 and first["new_now"] in demo.union(others)
-    assert first["old"] in others and first["new_old"] in others
+    assert first["old"] in others and first["new_old"] is None
     assert first["repeat_now"] == first["repeat_old"] == 4  # current student stays, with the demo work
     assert first["new_repeat_now"] == first["new_repeat_old"] and first["new_repeat_now"] in demo.union(others)
     assert first["past_only"] is None
@@ -319,13 +320,17 @@ def test_demo_advisors_keep_current_students_and_reruns_converge() -> None:
         assert assign_unassigned(session, "2014J") == 0
     assert owners() == first
 
-    with factory.begin() as session:  # the seed also handles newly discovered past-only students
-        assert seed.assign_other_terms(session, demo, others, "2014J", 300) == 1
-        assert assign_unassigned(session, "2014J") == 0
-    first = owners()
-    assert first["past_only"] in others
-
     with factory.begin() as session:  # a rerun, then the API's own reconciliation
         assert seed.assign_other_terms(session, demo, others, "2014J", 300) == 0
         assert assign_unassigned(session, "2014J") == 0
     assert owners() == first
+
+
+@needs_backend
+def test_earlier_term_is_not_written_over_the_current_term(seeded, monkeypatch) -> None:
+    monkeypatch.delenv("CURRENT_PRESENTATION")
+    assert seed.current_term() == "2014B"
+    with seeded.factory.begin() as session:
+        report = seed.seed_extras(session, seeded.users, NOW, seeded.results)
+    assert report["earlier_term"]["outcomes"] == report["earlier_term"]["contacts"] == 0
+    assert _count(seeded, seeded.db.StudentOutcome) == 0

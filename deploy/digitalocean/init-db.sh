@@ -116,9 +116,17 @@ DECLARE
     'chat_sessions',
     'chat_messages',
     'prediction_rescores',
+    'support_cases',
+    'support_entries',
     'advisor_assignments',
     'interventions',
     'prediction_assessments',
+    'student_person',
+    'assignment_settings',
+    'work_item',
+    'work_item_event',
+    'work_board_state',
+    'demo_clock',
     'alembic_version'
   ];
 BEGIN
