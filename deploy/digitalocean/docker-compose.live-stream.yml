@@ -1,0 +1,79 @@
+# Long-running live data stream for the admin page. Started and stopped only by
+# scripts/oci/run-live-stream.sh; use with docker-compose.prod.yml and docker-compose.demo-stream.yml.
+x-live-logging: &live-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  live-init:
+    image: python:3.12.16-slim
+    platform: linux/arm64
+    profiles: [live]
+    restart: "no"
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["chown 10001:10001 /mnt/data/live && chmod 0750 /mnt/data/live"]
+    volumes:
+      - live_exchange:/mnt/data/live
+    mem_limit: 32m
+    security_opt: [no-new-privileges:true]
+
+  live-replay:
+    image: python:3.12.16-slim
+    platform: linux/arm64
+    profiles: [live]
+    restart: unless-stopped
+    user: "10001:10001"
+    init: true
+    logging: *live-logging
+    entrypoint: ["/bin/sh", "/opt/learnguard/streaming/start.sh"]
+    networks: [lg_backend_net, lg_frontend_net]
+    depends_on:
+      live-init:
+        condition: service_completed_successfully
+    environment:
+      STREAM_ROLE: live
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ../streaming:/opt/learnguard/streaming:ro
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad:/mnt/data/oulad:ro
+      - live_exchange:/mnt/data/live
+    mem_limit: 256m
+    security_opt: [no-new-privileges:true]
+
+  live-scorer:
+    image: ${LG_ML_IMAGE:-ghcr.io/viethung12062005/learnguard-ml:latest}
+    profiles: [live]
+    restart: unless-stopped
+    init: true
+    logging: *live-logging
+    entrypoint: ["python", "/opt/learnguard/deploy/ml/live_trajectory.py"]
+    command: ["--serve"]
+    networks: [lg_backend_net]
+    depends_on:
+      live-init:
+        condition: service_completed_successfully
+    environment:
+      LEARNGUARD_PG_DSN: postgresql://lg_ml_writer:${LG_ML_WRITER_PASSWORD}@postgres:5432/${POSTGRES_DB:-learnguard}
+      LIVE_SECONDS_PER_DAY: ${LIVE_SECONDS_PER_DAY:-5}
+      MPLCONFIGDIR: /tmp/learnguard-matplotlib
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/oulad:/mnt/data/oulad:ro
+      - ${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts:/mnt/data/artifacts:rw
+      - ../ml:/opt/learnguard/deploy/ml:ro
+      - ${LG_ML_LOCK:-/opt/learnguard/.ml.lock}:/mnt/ml.lock:ro
+      - live_exchange:/mnt/data/live
+    mem_limit: 5120m
+    cpus: 2.0
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  live_exchange:
+    name: lg_live_exchange
