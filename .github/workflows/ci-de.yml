@@ -50,7 +50,7 @@ jobs:
       - name: Install Airflow for DAG import tests
         run: |
           python3 -m pip install \
-            'apache-airflow[docker]==3.4.0' apache-airflow-providers-standard pytest \
+            'apache-airflow[docker]==3.4.0' apache-airflow-providers-standard pytest numpy pandas \
             --constraint https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.12.txt
       - name: Compile Python and run unit suites
         shell: bash

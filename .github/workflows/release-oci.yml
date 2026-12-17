@@ -159,11 +159,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
 
-      # Changes once a day: busts the cached OS-upgrade layer so security fixes released since the
-      # last cached build (e.g. a new libcrypto3) are not frozen out of the image.
+      # Changes hourly: busts the cached OS-upgrade layer so security fixes released since the
+      # last cached build (e.g. a new libcrypto3 or busybox) are not frozen out of the image.
       - name: OS patch date
         id: patch
-        run: echo "date=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+        run: echo "date=$(date -u +%Y%m%d%H)" >> "$GITHUB_OUTPUT"
 
       - name: Build image (linux/arm64) for scanning
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
