@@ -59,9 +59,9 @@ jobs:
           find deploy/streaming airflow deploy/mlops tests/{streaming,airflow,mlops,ml_tracking,demo,cicd} \
             -type f -name '*.py' -print0 | xargs -0 -r python3 -I -m py_compile
           python3 -I -m py_compile deploy/ml/{retrain_pipeline,mlflow_tracking}.py
-          # test_pipeline_serving_paths_run_the_pinned_rescore_module requires learnguard.ml.rescore from Data-ML-MLOPS.
+          # tests/mlops/test_serving_links.py requires Data-ML-MLOPS + joblib and is tested in full by CI — Platform & 6-Layer AI Quality Gate / L2-L5 Gates.
           python3 -m pytest -v tests/streaming tests/airflow tests/mlops tests/ml_tracking tests/demo tests/cicd \
-            -k "not test_pipeline_serving_paths_run_the_pinned_rescore_module"
+            --ignore=tests/mlops/test_serving_links.py
       - name: Validate combined production and demo Compose overlays
         shell: bash
         run: |
