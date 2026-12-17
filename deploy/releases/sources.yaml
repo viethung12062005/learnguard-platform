@@ -13,7 +13,7 @@ components:
   api:
     image_name: learnguard-api
     repo: ntk223/BE-MLOPS
-    ref: "56974b41bbabb6bb83b676e85840bea9b35f613c"
+    ref: "fdc5d2150abaa9bed9afd82e31b036b14c96e4ae"
     dockerfile: deploy/docker/Dockerfile.api
     context_dir: BE-MLOPS
   ml:

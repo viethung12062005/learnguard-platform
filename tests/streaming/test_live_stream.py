@@ -77,6 +77,15 @@ def test_workflow_is_manual_approved_and_serialised():
     assert job["if"] == "github.ref == 'refs/heads/main'"
 
 
+def test_backup_is_written_atomically_and_never_overwritten(tmp_path):
+    path = tmp_path / "live-stream" / "trajectory.jsonl"
+    scorer.write_once(path, ['{"a": 1}'])
+    scorer.write_once(path, ['{"a": 2}'])
+
+    assert scorer.load_backup(path) == ['{"a": 1}']
+    assert list(path.parent.iterdir()) == [path]
+
+
 @pytest.mark.parametrize(("decision", "status", "writes"), [
     ("NO_DRIFT", "ok", True),
     ("WARN_MONITOR", "ok", True),
@@ -87,6 +96,10 @@ def test_only_a_data_quality_failure_stops_weekly_scoring(
     tmp_path, monkeypatch, decision, status, writes
 ):
     """Distribution drift is recorded and the champion still scores; no retraining."""
+    # CI has no parquet engine; only the decision handling is under test here.
+    monkeypatch.setattr(pd.DataFrame, "to_parquet",
+                        lambda frame, path, **kwargs: frame.to_pickle(path))
+    monkeypatch.setattr(pd, "read_parquet", lambda path, **kwargs: pd.read_pickle(path))
     written = []
     columns = ["code_module", "code_presentation", "student_key", "cutoff_day", "risk_score",
                "threshold", "status", "model_version"]

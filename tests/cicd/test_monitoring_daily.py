@@ -396,13 +396,22 @@ LLM_READ_COLUMNS = {
                "citations", "created_at"},
     "decisions": {"decision_id", "brief_id", "action"},
 }
+# Live data stream tables (BE 0a1b2c3d4e5f): the only backend tables the stream service writes.
+STREAM_GRANTS = {
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO lg_ml_writer",
+    "GRANT USAGE, SELECT ON SEQUENCE public.stream_weekly_runs_id_seq TO lg_ml_writer",
+    "GRANT SELECT, UPDATE ON public.stream_commands TO lg_ml_writer",
+}
 
 
 @pytest.mark.parametrize("path", GRANT_FILES, ids=lambda path: path.name)
 def test_ml_writer_reads_only_the_llm_scorecard_columns(path: Path) -> None:
     sql = "\n".join(line for line in path.read_text().splitlines() if not line.lstrip().startswith(("--", "#")))
     grants = [" ".join(g.split()) for g in re.findall(r"GRANT\s[^;]*?TO lg_ml_writer", sql)]
-    backend = [g for g in grants if "SCHEMA" not in g and "ml_predictions" not in g]
+    assert STREAM_GRANTS <= set(grants)
+    assert "ARRAY['stream_daily_stats', 'stream_weekly_runs', 'stream_status']" in sql
+    backend = [g for g in grants
+               if "SCHEMA" not in g and "ml_predictions" not in g and g not in STREAM_GRANTS]
     found = {}
     for grant in backend:
         match = re.fullmatch(r"GRANT SELECT \(([a-z_, ]+)\) ON public\.(\w+) TO lg_ml_writer", grant)

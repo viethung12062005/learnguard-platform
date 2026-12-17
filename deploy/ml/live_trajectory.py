@@ -79,9 +79,16 @@ def save_backup(path: Path, records: list[str]) -> None:
         raise ValueError("live_backup_no_rows")
     if any(json.loads(record)["cutoff_day"] != BASE_DAY for record in records):
         raise ValueError("live_backup_rows_not_week4")
+    write_once(path, records)
+
+
+def write_once(path: Path, records: list[str]) -> None:
+    """Atomic, and an existing backup is never overwritten."""
+    if path.exists():
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_suffix(".tmp")
-    pending.write_text("\n".join(records) + "\n", encoding="utf-8")
+    pending.write_text("".join(f"{record}\n" for record in records), encoding="utf-8")
     os.replace(pending, path)
 
 
@@ -438,9 +445,8 @@ class Service:
     def serve(self) -> None:
         backup = _backup_path(self.args.artifacts_dir)
         if not backup.exists():  # before the first write of either table
-            trajectory = _trajectory_backup_path(self.args.artifacts_dir)
-            trajectory.write_text(
-                "".join(f"{row}\n" for row in read_trajectory(self.dsn)), encoding="utf-8"
+            write_once(
+                _trajectory_backup_path(self.args.artifacts_dir), read_trajectory(self.dsn)
             )
         save_backup(backup, read_rows(self.dsn))
         for stale in self.args.exchange.iterdir():
