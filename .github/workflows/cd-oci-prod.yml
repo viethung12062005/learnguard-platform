@@ -106,7 +106,10 @@ jobs:
                   if deploy.get('conclusion') != 'success':
                       continue
                   # The deploy job's log holds the immutable references it was given; tags can move.
-                  log = read('gh', 'api', f"repos/{repo}/actions/jobs/{deploy['id']}/logs")
+                  try:
+                      log = read('gh', 'api', '--allow-escape-sequences', f"repos/{repo}/actions/jobs/{deploy['id']}/logs")
+                  except subprocess.CalledProcessError:
+                      log = read('gh', 'api', f"repos/{repo}/actions/jobs/{deploy['id']}/logs")
                   seen = {name: set(re.findall(rf'(?m)^\S+Z +{name}: (\S+)\s*$', log)) for name in wanted}
                   if seen != {name: {image} for name, image in wanted.items()}:
                       continue
