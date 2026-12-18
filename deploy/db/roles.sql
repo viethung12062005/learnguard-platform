@@ -127,6 +127,25 @@ BEGIN
 END
 $capacity$;
 
+-- Live data stream (BE 0a1b2c3d4e5f): the stream service publishes results and picks up commands.
+DO $stream$
+DECLARE
+  tbl text;
+BEGIN
+  FOREACH tbl IN ARRAY ARRAY['stream_daily_stats', 'stream_weekly_runs', 'stream_status'] LOOP
+    IF to_regclass('public.' || tbl) IS NOT NULL THEN
+      EXECUTE format('GRANT SELECT, INSERT, UPDATE, DELETE ON public.%I TO lg_ml_writer', tbl);
+    END IF;
+  END LOOP;
+  IF to_regclass('public.stream_weekly_runs_id_seq') IS NOT NULL THEN
+    GRANT USAGE, SELECT ON SEQUENCE public.stream_weekly_runs_id_seq TO lg_ml_writer;
+  END IF;
+  IF to_regclass('public.stream_commands') IS NOT NULL THEN
+    GRANT SELECT, UPDATE ON public.stream_commands TO lg_ml_writer;
+  END IF;
+END
+$stream$;
+
 -- LLM scorecard (`learnguard evaluate release`): the ML worker READS exactly the columns its store
 -- reader selects, nothing else. Advisor free text (decisions.feedback), user ids and token counts are
 -- not granted. A table whose migration is not applied yet is skipped and granted on the next run.

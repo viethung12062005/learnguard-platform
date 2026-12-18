@@ -47,9 +47,10 @@ jobs:
           done
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck -x scripts/do/*.sh scripts/cd/*.sh deploy/digitalocean/*.sh
-            shellcheck scripts/oci/ml-incident-vm.sh
+            shellcheck scripts/oci/ml-incident-vm.sh scripts/oci/run-live-stream.sh
           fi
           bash -n scripts/oci/ml-incident-vm.sh
+          bash -n scripts/oci/run-live-stream.sh
 
       - name: Monitoring scripts and systemd units (bash -n, ShellCheck, systemd-analyze)
         run: |

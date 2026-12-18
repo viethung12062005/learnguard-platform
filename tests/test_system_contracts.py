@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pandas as pd
 from fastapi.testclient import TestClient
+from learnguard.data.features import DISPLAY_FACT_COLUMNS
 from learnguard.ml.scoring import (
     PREDICTION_COLUMNS,
     STATS_FEATURE_COLUMNS,
@@ -116,7 +117,8 @@ def test_prediction_batch_and_evaluation_contract_with_fastapi_backend(
         for sig in signals:
             assert sig.direction in {"increases_risk", "decreases_risk", "neutral"}
         feats = _parse_features(row["features_json"])
-        assert set(feats.keys()) == set(STATS_FEATURE_COLUMNS)
+        # Model statistics plus the display-only facts advisors see (never model inputs).
+        assert set(feats.keys()) == {*STATS_FEATURE_COLUMNS, *DISPLAY_FACT_COLUMNS}
         assert not (set(feats.keys()) & forbidden_demographics)
 
     # 2. Verify BE-MLOPS FastAPI /evaluations endpoints serve all 3 scorecards (data, ml, behavioral)
