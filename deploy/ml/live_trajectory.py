@@ -376,7 +376,11 @@ class Service:
         try:
             for day in range(first, last + 1):
                 wait_for(target / f"day-{day}.csv", 300 + self.args.seconds_per_day)
-                shutil.move(target / f"day-{day}.csv", self.days / f"day-{day}.csv")
+                # The exchange is another volume: copy aside, then rename, so the API
+                # (which reads this folder) never sees a half-written day.
+                pending = self.days / f"day-{day}.tmp"
+                shutil.move(target / f"day-{day}.csv", pending)
+                os.replace(pending, self.days / f"day-{day}.csv")
                 stats = day_stats(self.days / f"day-{day}.csv", day)
                 _execute(self.dsn,
                          "INSERT INTO stream_daily_stats (sim_day, sim_week, events, clicks, "

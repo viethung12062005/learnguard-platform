@@ -154,3 +154,16 @@ def test_only_a_data_quality_failure_stops_weekly_scoring(
         status, decision, 3.0)
     assert written == (["predictions", "trajectory"] if writes else [])
     assert result["scored"] == int(writes)
+
+
+def test_the_api_reads_the_day_files_where_the_service_writes_them():
+    """The backend reads `artifacts/live-stream/days` beside its OULAD directory."""
+    root = Path(__file__).resolve().parents[2] / "deploy" / "digitalocean"
+    api = (root / "docker-compose.prod.yml").read_text(encoding="utf-8")
+    api = api.split("\n  api:\n")[1].split("\n  frontend:\n")[0]
+    live = (root / "docker-compose.live-stream.yml").read_text(encoding="utf-8")
+    artifacts = "${LG_DATA_ROOT:-/opt/learnguard/data}/artifacts:/mnt/data/artifacts"
+
+    assert "OULAD_DATA_DIR: /mnt/data/oulad" in api
+    assert f"{artifacts}:ro" in api
+    assert f"{artifacts}:rw" in live
