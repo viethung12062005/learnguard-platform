@@ -6,22 +6,22 @@
 schema: release-manifest.v2
 environment: prod
 target_platform: oci-a1-compose
-updated_at: "2026-12-17T21:59:03Z"
+updated_at: "2026-12-18T03:15:12Z"
 updated_by: "github-actions[bot]"
 
 components:
   api:
-    image: "ghcr.io/viethung12062005/learnguard-api@sha256:9f8f5e2a7f64baf715e182a5d1e4affd2129c6eb60ad1cbfd96c373b2c3d49a9"
+    image: "ghcr.io/viethung12062005/learnguard-api@sha256:0b35ea58bfb2704948f79f05686176f32b9add9835c2e5c6898ba55adeee65c6"
     source_repo: "ntk223/BE-MLOPS"
-    source_commit: "cbff57ef258a9e4e483be47c994aa492873c1899"
+    source_commit: "be81a0c26a111eae9b0f9cb0cb0e826ebc4ef055"
   ml_batch:
-    image: "ghcr.io/viethung12062005/learnguard-ml@sha256:d1b4ddf43a5a380c1165f64d2fb275de9cad22fcc4ed062a4042efeee7bb9652"
+    image: "ghcr.io/viethung12062005/learnguard-ml@sha256:43def2e1a25fc0f7c1f97eb26b3d2d5ee22cbc73ed9e1ded9fab0436699b7b04"
     source_repo: "ntk223/Data-ML-MLOPS"
-    source_commit: "11976fc7aae9efedd40151d60e874f9abb521bc8"
+    source_commit: "c145fb28d842fef1d33019960858699d64eca324"
   frontend:
-    image: "ghcr.io/viethung12062005/learnguard-fe@sha256:28011cd0fcf7cc46dec82ff8cf5370b40a0d519117652ccac5f9e03e94192304"
+    image: "ghcr.io/viethung12062005/learnguard-fe@sha256:6c2a305a197039e13438e4bd107e29ba8b9f91951336620938e87bf187cdab34"
     source_repo: "ntk223/FE-MLOPS"
-    source_commit: "6899c5ed1171fe5824ec1881452fb71586f7a77f"
+    source_commit: "da236aafa198649f591661fa878409d95a393412"
 
 active_model_release:
   release_id: "release-v2-prod-cutoff27"
